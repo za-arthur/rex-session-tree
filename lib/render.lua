@@ -5,7 +5,7 @@ local tree = dofile(tree_mod_dir .. "tree.lua")
 
 local M = {}
 
-M.glyph = { busy = "●", idle = "○", ro = "◌" }
+M.glyph = { busy = "●", idle = "○", ro = "◌", run = "◦" }
 
 --- Display width: one column per UTF-8 character.
 function M.width(s)
@@ -64,43 +64,181 @@ local function age(now, iso)
 end
 M.age = age
 
---- Rows in display order. opts.folds: set of "g:<branch name>" / "n:<id>";
---- opts.live: session id -> { state = "busy"|"idle"|"ro" }.
+--- Local HH:MM of an ISO UTC timestamp; offset_min shifts it (the panel passes
+--- the local zone, tests leave it at 0 so goldens do not depend on the machine).
+function M.hhmm(iso, offset_min)
+	local h, mi = tostring(iso or ""):match("T(%d+):(%d+)")
+	if not h then
+		return "--:--"
+	end
+	local t = ((tonumber(h) * 60 + tonumber(mi) + (offset_min or 0)) % 1440)
+	return string.format("%02d:%02d", math.floor(t / 60), t % 60)
+end
+
+--- Whether a foldable row is folded: an explicit entry wins, else the default.
+function M.folded(folds, key, default)
+	local v = folds[key]
+	if v == nil then
+		return default and true or false
+	end
+	return v and true or false
+end
+
+local function lower_has(hay, needle)
+	return type(hay) == "string" and hay:lower():find(needle, 1, true) ~= nil
+end
+
+--- Rows in display order. opts.folds: key -> true (folded) / false (open); a
+--- missing key takes the row's default (subagents and "earlier" folded, the rest
+--- open). opts.live: session id -> { state = "busy"|"idle"|"ro" }.
+--- opts.filter: case-insensitive text; only matching rows and their ancestors
+--- are kept, and folds are ignored. opts.expand: ignore folds, open everything.
+--- opts.snippets (default true): show prompt snippets in rewind rows.
+--- opts.utc_offset: minutes added to the HH:MM of rewind rows.
+--- Every row has key, depth, pkey (key of the parent row), foldable, folded and
+--- id (the owning session, what Enter/f act on).
 function M.rows(t, opts)
 	opts = opts or {}
 	local folds, live = opts.folds or {}, opts.live or {}
-	local rows = {}
-	local function add_node(n, depth)
+	local filter = tostring(opts.filter or ""):lower()
+	local snippets = opts.snippets ~= false
+	local all = {}
+	local function emit(row, parent)
+		row.parent = parent
+		all[#all + 1] = row
+		return #all
+	end
+	local function add_node(n, depth, parent)
+		local ghost
 		if n.ghost then
-			rows[#rows + 1] = { kind = "ghost", depth = depth, text = "⑂ from " .. tree.id8(n.ghost.from) .. " (" .. n.ghost.reason .. ")" }
+			ghost = emit({ kind = "ghost", depth = depth, text = "⑂ from " .. tree.id8(n.ghost.from) .. " (" .. n.ghost.reason .. ")" }, parent)
 		end
 		local l = live[n.id]
-		local folded = folds["n:" .. n.id]
-		rows[#rows + 1] = {
+		local title = n.title
+		if n.chain then
+			title = "↪ (" .. n.chain .. (n.chain_broken and "?" or "") .. ") " .. title
+		end
+		local me = emit({
 			kind = "session",
 			id = n.id,
 			key = "n:" .. n.id,
 			depth = depth,
-			title = n.title,
+			title = title,
 			state = l and l.state or nil,
-			marker = #n.children > 0 and (folded and "▸" or "▾") or " ",
 			age = age(opts.now, n.ts),
 			node = n,
-		}
-		if not folded then
-			for _, c in ipairs(n.children) do
-				add_node(c, depth + 1)
+			match = { n.title, n.first or false, n.last or false, n.branch },
+		}, parent)
+		if ghost then
+			all[ghost].follow = me
+		end
+		for _, c in ipairs(n.children) do
+			add_node(c, depth + 1, me)
+		end
+		for _, b in ipairs(n.branches or {}) do
+			local label = "↺ edit " .. M.hhmm(b.ts, opts.utc_offset)
+			if snippets and b.snip and b.snip ~= "" then
+				label = label .. ' "' .. M.clip(b.snip, 40) .. '"'
+			end
+			emit({
+				kind = "branch", id = n.id, key = "b:" .. n.id .. ":" .. tostring(b.uuid), depth = depth + 1,
+				title = label, node = n, match = { b.snip or false },
+			}, me)
+		end
+		if n.agents then
+			local g = emit({
+				kind = "agents", id = n.id, key = "a:" .. n.id, depth = depth + 1, default_fold = true, node = n,
+				title = "» " .. #n.agents .. (#n.agents == 1 and " subagent" or " subagents"),
+			}, me)
+			for _, a in ipairs(n.agents) do
+				local label = "» " .. (a.type ~= "" and a.type or "agent")
+				if a.desc ~= "" then
+					label = label .. ": " .. a.desc
+				end
+				emit({
+					kind = "agent", id = n.id, key = "x:" .. n.id .. ":" .. a.id, depth = depth + 2, node = n,
+					title = label, state = (not a.finished) and "run" or nil, match = { a.type, a.desc },
+				}, g)
+			end
+		end
+		if n.earlier then
+			local g = emit({
+				kind = "earlier", id = n.id, key = "e:" .. n.id, depth = depth + 1, default_fold = true, node = n,
+				title = "↪ earlier (" .. #n.earlier .. ")",
+			}, me)
+			for _, e in ipairs(n.earlier) do
+				emit({
+					kind = "segment", id = n.id, show_id = e.id, key = "s:" .. n.id .. ":" .. e.id, depth = depth + 2, node = n,
+					title = e.title, age = age(opts.now, e.ts), match = { e.title },
+				}, g)
 			end
 		end
 	end
 	for _, g in ipairs(t.groups) do
-		local folded = folds["g:" .. g.name]
 		local name = g.name .. (g.decoration and (" " .. g.decoration) or "")
-		rows[#rows + 1] = { kind = "group", key = "g:" .. g.name, depth = 0, title = name, marker = folded and "▸" or "▾" }
-		if not folded then
-			for _, r in ipairs(g.roots) do
-				add_node(r, 1)
+		local gi = emit({ kind = "group", key = "g:" .. g.name, depth = 0, title = name }, nil)
+		for _, r in ipairs(g.roots) do
+			add_node(r, 1, gi)
+		end
+	end
+
+	-- Which rows are shown.
+	local has_child = {}
+	for _, r in ipairs(all) do
+		if r.parent then
+			has_child[r.parent] = true
+		end
+	end
+	local show = {}
+	if filter ~= "" then
+		for i, r in ipairs(all) do
+			for _, m in ipairs(r.match or {}) do
+				if lower_has(m, filter) then
+					local j = i
+					while j and not show[j] do
+						show[j] = true
+						j = all[j].parent
+					end
+					break
+				end
 			end
+		end
+		for i, r in ipairs(all) do
+			if r.follow and show[r.follow] then
+				show[i] = true
+			end
+		end
+	else
+		local open = {}
+		for i, r in ipairs(all) do
+			local foldable = has_child[i] or false
+			r.foldable = foldable
+			r.folded = foldable and not opts.expand and M.folded(folds, r.key or "", r.default_fold) or false
+			open[i] = foldable and not r.folded
+			show[i] = r.parent == nil or (show[r.parent] and open[r.parent]) or false
+		end
+		for i, r in ipairs(all) do
+			if r.follow then
+				show[i] = show[r.follow]
+			end
+		end
+	end
+	local rows, keyof, vis_child = {}, {}, {}
+	for i, r in ipairs(all) do
+		keyof[i] = r.key
+		if show[i] and r.parent then
+			vis_child[r.parent] = true
+		end
+	end
+	for i, r in ipairs(all) do
+		if show[i] then
+			if filter ~= "" then
+				r.foldable, r.folded = false, false -- everything shown is open
+			end
+			r.marker = ((filter == "" and has_child[i]) or vis_child[i]) and (r.folded and "▸" or "▾") or " "
+			r.pkey = r.parent and keyof[r.parent] or nil
+			r.parent, r.follow, r.match = nil, nil, nil
+			rows[#rows + 1] = r
 		end
 	end
 	return rows
@@ -108,7 +246,7 @@ end
 
 local sgr = {
 	reset = "\27[0m", bold = "\27[1m", dim = "\27[2m", rev = "\27[7m",
-	green = "\27[32m", yellow = "\27[33m", cyan = "\27[36m",
+	green = "\27[32m", yellow = "\27[33m", cyan = "\27[36m", magenta = "\27[35m",
 }
 
 --- One text line per row. opts: width, color, selected (row index), ids.
@@ -127,8 +265,8 @@ function M.lines(rows, opts)
 		else
 			local g = r.state and M.glyph[r.state] or " "
 			text = indent .. r.marker .. g .. " " .. r.title
-			if opts.ids then
-				text = text .. " [" .. tree.id8(r.id) .. "]"
+			if opts.ids and (r.kind == "session" or r.kind == "segment") then
+				text = text .. " [" .. tree.id8(r.show_id or r.id) .. "]"
 			end
 			if r.state == "ro" then
 				right = "RO "
@@ -147,8 +285,10 @@ function M.lines(rows, opts)
 				style = sgr.dim
 			elseif r.state == "busy" then
 				style = sgr.yellow
-			elseif r.state == "ro" then
+			elseif r.state == "ro" or r.state == "run" or r.kind == "agent" or r.kind == "agents" or r.kind == "earlier" or r.kind == "segment" then
 				style = sgr.dim
+			elseif r.kind == "branch" then
+				style = sgr.magenta
 			end
 			if opts.selected == i then
 				style = style .. sgr.rev

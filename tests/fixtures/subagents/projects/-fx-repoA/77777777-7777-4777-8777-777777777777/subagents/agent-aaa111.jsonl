@@ -1,0 +1,1 @@
+{"type": "user", "uuid": "s1", "isSidechain": true, "timestamp": "2026-02-03T09:02:00.000Z", "cwd": "/fx/repoA", "message": {"role": "user", "content": "SHOULD NOT APPEAR"}}

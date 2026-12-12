@@ -6,6 +6,12 @@ def ptext:
   elif (.message.content | type) == "array" then
     ([.message.content[] | select(type == "object" and .type == "text") | .text] | first // null)
   else null end;
+# A real user prompt (not a tool_result fan-out, meta or compact summary).
+def is_real:
+  .type == "user" and (.isSidechain != true) and (.isMeta != true) and (.isCompactSummary != true)
+  and ((.message.content | type) == "string"
+       or ((.message.content | type) == "array"
+           and ([.message.content[] | select(type == "object" and .type == "tool_result")] | length) == 0));
 def is_prompt($t):
   .type == "user" and (.isSidechain != true) and (.isMeta != true)
   and ((.origin.kind // "human") == "human")
@@ -22,7 +28,9 @@ def is_prompt($t):
         timestamp: $r.timestamp, cwd: $r.cwd, gitBranch: $r.gitBranch,
         forkedFrom: (if ($r.forkedFrom | type) == "object" then $r.forkedFrom else null end),
         isPrompt: (if ($ty == "user" and ($r | is_prompt($pt))) then true else null end),
-        snippet: (if ($ty == "user" and ($r | is_prompt($pt))) then ($pt | snip) else null end)
+        snippet: (if ($ty == "user" and ($r | is_prompt($pt))) then ($pt | snip) else null end),
+        realPrompt: (if ($r | is_real) then true else null end),
+        rsnip: (if ($r | is_real) then (($pt // "") | gsub("<[^>]*>"; " ") | snip) else null end)
       }
   elif $ty == "custom-title" then {type: $ty, customTitle: $r.customTitle}
   elif $ty == "ai-title" then {type: $ty, aiTitle: $r.aiTitle}

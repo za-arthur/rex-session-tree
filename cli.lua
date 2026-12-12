@@ -1,5 +1,7 @@
 -- Headless tree printer.
 --   luajit cli.lua repo=/path/to/repo [json=1] [ids=1] [--claude-dir DIR] [--no-git] [--now ISO]
+--                  [width=N] [expand=1] [filter=TEXT] [snippets=1]
+-- Rewind rows show prompt snippets only with snippets=1 (times are UTC here).
 --   rex do cli.lua repo=/path/to/repo
 -- --no-git maps cwd -> repo with DIR/repo-map.json instead of asking git
 -- (fixtures); unmapped cwds are "cwd:<path>".
@@ -83,7 +85,15 @@ local function main()
 	end
 	local now = a.now and iso_to_epoch(a.now) or nil
 	local lines = { repo.label(key) .. " (" .. t.count .. ")" }
-	local rows = render.rows(t, { now = now })
+	local function flag(v)
+		return v ~= nil and v ~= false and v ~= "0" and v ~= 0
+	end
+	local rows = render.rows(t, {
+		now = now,
+		expand = flag(a.expand),
+		filter = type(a.filter) == "string" and a.filter or nil,
+		snippets = flag(a.snippets),
+	})
 	for _, l in ipairs(render.lines(rows, { width = tonumber(a.width) or 60, ids = a.ids and a.ids ~= "0" })) do
 		lines[#lines + 1] = (l:gsub("%s+$", ""))
 	end

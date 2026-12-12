@@ -1,0 +1,4 @@
+repoA (1)
+▾ main
+ ▾  Agent session [77777777]
+   ▸  » 2 subagents

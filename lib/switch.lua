@@ -158,7 +158,16 @@ local function focus(session, block)
 	return err
 end
 
-local function open_split(ctx, target)
+--- argv of the split's program: claude --resume <id> [--fork-session].
+function M.split_command(claude, id, fork)
+	local cmd = { claude, "--resume", id }
+	if fork then
+		cmd[#cmd + 1] = "--fork-session"
+	end
+	return cmd
+end
+
+local function open_split(ctx, target, fork)
 	local cwd = target.last_cwd
 	if not cwd or not sys.is_dir(cwd) then
 		return "cwd is missing: " .. tostring(cwd), true
@@ -170,8 +179,8 @@ local function open_split(ctx, target)
 	local layout = {
 		block = {
 			flavor = terminal .. ".shell",
-			label = "claude " .. tostring(target.id):sub(1, 8),
-			options = { command = { claude, "--resume", target.id }, cwd = cwd },
+			label = (fork and "fork " or "claude ") .. tostring(target.id):sub(1, 8),
+			options = { command = M.split_command(claude, target.id, fork), cwd = cwd },
 		},
 	}
 	local res, err
@@ -190,7 +199,14 @@ local function open_split(ctx, target)
 	if err ~= nil then
 		return "resume failed: " .. tostring(err), true
 	end
-	return "resumed in " .. cwd, false, res and res.block_ids and res.block_ids[1]
+	return (fork and "forked in " or "resumed in ") .. cwd, false, res and res.block_ids and res.block_ids[1]
+end
+
+--- Always a split running `claude --resume <id> --fork-session` in the
+--- session's latest cwd; fine for a live session too (the original is not
+--- touched). target: summary { id, last_cwd }.
+function M.fork(ctx, target)
+	return open_split(ctx, target, true)
 end
 
 --- ctx: { session_id (Rex session of the panel), window_id, anchor (last work

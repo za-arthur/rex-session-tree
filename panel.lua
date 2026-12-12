@@ -2,8 +2,10 @@
 -- sidebar pane the watcher opened. It only reads focus.json / live.json /
 -- index.json from the state dir (polled every 250 ms) and builds the tree for
 -- the repo of the tab's focused work pane.
--- Keys: j/k or arrows move, Enter switches (or folds a group; resumes in an
--- idle Claude pane when safe), o always opens a split, h/l fold, r rescans, q hides the sidebar.
+-- Keys: j/k or arrows move, g/G top/bottom, Enter switches (or folds a group;
+-- resumes in an idle Claude pane when safe), o always opens a split, f forks the
+-- session in a split, h/l fold, p info box, / filter, ? help, r rescans, q hides
+-- the sidebar. Folds, filter and boxes live in memory only.
 
 local dir = debug.getinfo(1, "S").source:match("^@?(.*/)") or "./"
 local sys = dofile(dir .. "lib/sys.lua")
@@ -14,6 +16,8 @@ local tree_mod = dofile(dir .. "lib/tree.lua")
 local render = dofile(dir .. "lib/render.lua")
 local switch = dofile(dir .. "lib/switch.lua")
 local repo_mod = dofile(dir .. "lib/repo.lua")
+local nav = dofile(dir .. "lib/nav.lua")
+local info = dofile(dir .. "lib/info.lua")
 
 local terminal = "com.superlogical.terminal"
 local window_id = rex.args.window
@@ -39,8 +43,22 @@ local P = {
 	tree = nil,
 	repo = nil,
 	rows = {},
+	filter = "",
+	filtering = false,
+	show_info = false,
+	show_help = false,
 	dirty = true,
 }
+
+local function utc_offset_min()
+	local z = os.date("%z")
+	local sign, h, m = tostring(z):match("^([+-])(%d%d)(%d%d)$")
+	if not sign then
+		return 0
+	end
+	return (sign == "-" and -1 or 1) * (tonumber(h) * 60 + tonumber(m))
+end
+local UTC_OFFSET = utc_offset_min()
 
 local sgr = { reset = "\27[0m", bold = "\27[1m", dim = "\27[2m", red = "\27[31m", cyan = "\27[36m" }
 
@@ -102,7 +120,7 @@ local function rebuild_rows()
 	for id, l in pairs(P.live) do
 		live[id] = { state = l.state }
 	end
-	P.rows = P.tree and render.rows(P.tree, { folds = P.folds, live = live, now = now() }) or {}
+	P.rows = P.tree and render.rows(P.tree, { folds = P.folds, live = live, now = now(), filter = P.filter, utc_offset = UTC_OFFSET }) or {}
 	-- keep the selection on the same row; otherwise the first session
 	local found
 	for i, r in ipairs(P.rows) do
@@ -130,7 +148,32 @@ local function draw()
 	local out = { "\27[?2026h" }
 	-- one column short: a full last column leaves the cursor pending-wrap and EL would erase it
 	local width, height = math.max(10, P.cols - 1), P.rows_h or P.rows
-	local body_h = math.max(1, height - 2)
+	-- footer: the status (wrapped, up to 3 lines), the filter, or key hints
+	local footer_lines
+	if P.filtering then
+		footer_lines = { sgr.cyan .. info.filter_footer(P.filter, true, width) .. sgr.reset }
+	elseif P.status and now() < P.status_until then
+		footer_lines = info.wrap(P.status, width, 3)
+		for i, l in ipairs(footer_lines) do
+			footer_lines[i] = (P.status_err and sgr.red or sgr.cyan) .. l .. sgr.reset
+		end
+	elseif P.filter ~= "" then
+		footer_lines = { sgr.cyan .. info.filter_footer(P.filter, false, width) .. sgr.reset }
+	else
+		footer_lines = { sgr.dim .. render.clip(info.footer_hint(width), width) .. sgr.reset }
+	end
+	local total_h = math.max(1, height - 1 - #footer_lines)
+	-- inline box: info (p) or help (?)
+	local box = {}
+	if P.show_help then
+		box = info.help_lines(width)
+	elseif P.show_info then
+		local r = P.rows[P.sel]
+		local node = r and r.node
+		box = info.lines(node, { width = width, state = node and P.live[node.id] and P.live[node.id].state, utc_offset = UTC_OFFSET })
+	end
+	local box_h = math.min(#box, math.max(0, math.floor(total_h * 0.7)))
+	local body_h = math.max(1, total_h - box_h)
 	-- header
 	local title
 	if not P.focus then
@@ -139,6 +182,9 @@ local function draw()
 		title = "no repo for focused pane"
 	else
 		title = repo_mod.label(P.repo) .. " (" .. (P.tree and P.tree.count or 0) .. ")"
+		if P.filter ~= "" then
+			title = title .. " /" .. P.filter
+		end
 	end
 	out[#out + 1] = "\27[1;1H" .. sgr.bold .. render.clip(title, width) .. sgr.reset .. "\27[K"
 	-- body
@@ -153,14 +199,12 @@ local function draw()
 		local line = lines[P.scroll + i]
 		out[#out + 1] = string.format("\27[%d;1H%s\27[K", i + 1, line or "")
 	end
-	-- footer: status or key hints
-	local footer
-	if P.status and now() < P.status_until then
-		footer = (P.status_err and sgr.red or sgr.cyan) .. render.clip(P.status, width) .. sgr.reset
-	else
-		footer = sgr.dim .. render.clip("j/k move  Enter open  o split  r rescan  q hide", width) .. sgr.reset
+	for i = 1, box_h do
+		out[#out + 1] = string.format("\27[%d;1H%s%s%s\27[K", 1 + body_h + i, sgr.dim, box[i], sgr.reset)
 	end
-	out[#out + 1] = string.format("\27[%d;1H%s\27[K", height, footer)
+	for i, l in ipairs(footer_lines) do
+		out[#out + 1] = string.format("\27[%d;1H%s\27[K", height - #footer_lines + i, l)
+	end
 	out[#out + 1] = "\27[?2026l"
 	io.write(table.concat(out))
 	io.flush()
@@ -176,12 +220,8 @@ local function sync_size()
 end
 
 -- Actions ------------------------------------------------------------------------
-local function move(step)
-	local i = P.sel
-	repeat
-		i = i + step
-	until i < 1 or i > #P.rows or P.rows[i].kind ~= "ghost"
-	if i >= 1 and i <= #P.rows then
+local function select_row(i)
+	if i ~= P.sel and P.rows[i] then
 		P.sel = i
 		P.selected_key = P.rows[i].key
 		P.dirty = true
@@ -189,11 +229,33 @@ local function move(step)
 end
 
 local function toggle_fold()
-	local r = P.rows[P.sel]
-	if r and r.key and (r.kind == "group" or r.marker ~= " ") then
-		P.folds[r.key] = not P.folds[r.key] or nil
+	if nav.toggle(P.rows, P.sel, P.folds) then
 		P.dirty = true
 	end
+end
+
+local rewind_hint = "use /rewind (Esc Esc) to pick this branch"
+
+--- The session row Enter/o/f act on; the status line says why when none.
+local function target_session(r)
+	if not r or not r.id then
+		set_status("select a session", true)
+		return nil
+	end
+	local s = P.sessions[r.id]
+	if not s then
+		set_status("unknown session", true)
+		return nil
+	end
+	return s
+end
+
+local function make_ctx()
+	return {
+		session_id = session_id,
+		window_id = window_id,
+		anchor = P.focus and P.focus.last_work_block or nil,
+	}
 end
 
 local function open_selected(force_split)
@@ -201,24 +263,35 @@ local function open_selected(force_split)
 	if not r then
 		return
 	end
-	if r.kind == "group" then
+	if r.kind == "group" or r.kind == "agents" or r.kind == "earlier" then
 		return toggle_fold()
 	end
-	if r.kind ~= "session" then
+	local s = target_session(r)
+	if not s then
 		return
 	end
-	local s = P.sessions[r.id]
-	if not s then
-		return set_status("unknown session", true)
-	end
-	local ctx = {
-		session_id = session_id,
-		window_id = window_id,
-		anchor = P.focus and P.focus.last_work_block or nil,
-	}
-	local ok, msg, is_err = pcall(switch.activate, ctx, s, P.live, { split = force_split })
+	local ok, msg, is_err = pcall(switch.activate, make_ctx(), s, P.live, { split = force_split })
 	if not ok then
 		return set_status("switch failed: " .. tostring(msg), true)
+	end
+	if r.kind == "branch" and not is_err then
+		msg = tostring(msg) .. " - " .. rewind_hint
+	end
+	set_status(msg, is_err)
+end
+
+local function fork_selected()
+	local r = P.rows[P.sel]
+	if r and (r.kind == "group" or r.kind == "agents" or r.kind == "earlier") then
+		return set_status("select a session to fork", true)
+	end
+	local s = target_session(r)
+	if not s then
+		return
+	end
+	local ok, msg, is_err = pcall(switch.fork, make_ctx(), s)
+	if not ok then
+		return set_status("fork failed: " .. tostring(msg), true)
 	end
 	set_status(msg, is_err)
 end
@@ -243,6 +316,9 @@ end
 
 local function escape()
 	local intro = read_byte()
+	if intro == nil then
+		return "esc" -- a bare Esc
+	end
 	if intro ~= "[" and intro ~= "O" then
 		return nil
 	end
@@ -264,16 +340,54 @@ local function key(k)
 	if k == "\27" then
 		k = escape()
 	end
-	if k == "j" or k == "down" then
-		move(1)
+	if not k then
+		return
+	end
+	if P.filtering then
+		-- incremental: every key edits the text; the tree follows at once
+		if k == "esc" then
+			P.filter, P.filtering = "", false
+		elseif k == "\r" or k == "\n" then
+			P.filtering = false
+		elseif k == "up" or k == "down" then
+			select_row(nav.move(P.rows, P.sel, k == "down" and 1 or -1))
+		elseif #k == 1 or k:byte(1) >= 194 then
+			P.filter = nav.edit(P.filter, k)
+		end
+		return
+	end
+	if k == "esc" then
+		if P.filter ~= "" then
+			P.filter = ""
+		else
+			P.show_info, P.show_help = false, false
+		end
+	elseif k == "j" or k == "down" then
+		select_row(nav.move(P.rows, P.sel, 1))
 	elseif k == "k" or k == "up" then
-		move(-1)
+		select_row(nav.move(P.rows, P.sel, -1))
+	elseif k == "g" then
+		select_row(nav.top(P.rows))
+	elseif k == "G" then
+		select_row(nav.bottom(P.rows))
 	elseif k == "\r" or k == "\n" then
 		open_selected()
 	elseif k == "o" then
 		open_selected(true)
-	elseif k == " " or k == "h" or k == "l" or k == "left" or k == "right" then
+	elseif k == "f" then
+		fork_selected()
+	elseif k == "h" or k == "left" then
+		select_row(nav.fold(P.rows, P.sel, P.folds))
+	elseif k == "l" or k == "right" then
+		nav.unfold(P.rows, P.sel, P.folds)
+	elseif k == " " then
 		toggle_fold()
+	elseif k == "p" then
+		P.show_info, P.show_help = not P.show_info, false
+	elseif k == "?" then
+		P.show_help, P.show_info = not P.show_help, false
+	elseif k == "/" then
+		P.filtering = true
 	elseif k == "r" then
 		toggle.request_rescan()
 		set_status("rescanning...", false)

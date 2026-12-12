@@ -1,0 +1,6 @@
+repoA (1)
+▾ main
+ ▾  Agent session [77777777]
+   ▾  » 2 subagents
+        » Explore: Find the index code
+      ◦ » general-purpose: Run the long benchmark suite

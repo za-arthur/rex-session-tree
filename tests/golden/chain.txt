@@ -1,0 +1,6 @@
+repoA (2)
+▾ fix/x
+    ↪ (1?) Broken chain [44444444]
+▾ main
+ ▾  ↪ (3) Migration part three [33333333]
+   ▸  ↪ earlier (2)

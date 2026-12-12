@@ -1,0 +1,1 @@
+{"agentType": "general-purpose", "description": "Run the long benchmark suite", "model": "sonnet", "toolUseId": "toolu_2", "finished": false, "spawnDepth": 1}

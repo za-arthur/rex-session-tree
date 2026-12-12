@@ -1,0 +1,4 @@
+{"type":"user","uuid":"d1","parentUuid":null,"isSidechain":false,"timestamp":"2026-01-04T10:00:00.000Z","cwd":"/fx/repoA","gitBranch":"fix/x","sessionId":"44444444-4444-4444-8444-444444444444","message":{"role":"user","content":"Orphan continuation"}}
+{"type":"assistant","uuid":"d2","parentUuid":"d1","isSidechain":false,"timestamp":"2026-01-04T10:05:00.000Z","cwd":"/fx/repoA","gitBranch":"fix/x","sessionId":"44444444-4444-4444-8444-444444444444","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}
+{"type":"continued-in","continuedInSessionId":"99999999-9999-4999-8999-999999999999","timestamp":"2026-01-04T11:00:00.000Z"}
+{"type":"ai-title","aiTitle":"Broken chain"}

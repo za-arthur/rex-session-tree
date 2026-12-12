@@ -2,6 +2,12 @@
 -- lists every file with size and mtime; only files that grew are read, from the
 -- byte after the last complete line, through lib/project.jq. A file that
 -- shrank is parsed again from byte 0. Nothing here prints message contents.
+-- Subagents are indexed from their small agent-<id>.meta.json files only, and
+-- re-read only when the file's size or mtime changed.
+-- Rewind branches: per transcript the real user prompts are kept by parent
+-- (kids). Only a transcript with a parent that has two or more of them keeps a
+-- uuid -> parentUuid graph in memory (never persisted; rebuilt from byte 0 when
+-- missing), so the active path to the leaf can be walked at export time.
 local dir = debug.getinfo(1, "S").source:match("^@?(.*/)") or "./"
 local sys = dofile(dir .. "sys.lua")
 local json = dofile(dir .. "json.lua")
@@ -17,12 +23,14 @@ function M.new(opts)
 	return setmetatable({
 		claude_dir = opts.claude_dir or (sys.home .. "/.claude"),
 		exec = opts.exec or sys.exec,
-		files = {}, -- path -> { size, offset, mtime, s = summary }
+		read_file = opts.read_file or sys.read_file,
+		files = {}, -- path -> { size, offset, mtime, s = summary, par? = graph }
+		agents = {}, -- meta path -> { size, mtime, sid, a = agent }
 	}, M)
 end
 
 local function new_summary(id, path)
-	return { id = id, path = path, cwds = {}, n = 0 }
+	return { id = id, path = path, cwds = {}, n = 0, kids = {} }
 end
 
 local function nonempty(s)
@@ -33,13 +41,37 @@ end
 
 local message_types = { user = true, assistant = true, system = true, attachment = true }
 
-local function fold(s, r)
+local function fold(s, r, par)
 	local t = r.type
 	if message_types[t] then
 		if r.isSidechain then
 			return
 		end
 		s.n = s.n + 1
+		if nonempty(r.uuid) then
+			s.last_uuid = r.uuid
+			if par then
+				par[r.uuid] = nonempty(r.parentUuid) or ""
+			end
+		end
+		if nonempty(r.timestamp) and not s.first_ts then
+			s.first_ts = r.timestamp
+		end
+		if r.realPrompt and nonempty(r.uuid) then
+			local pk = nonempty(r.parentUuid) or ""
+			local list = s.kids[pk]
+			if not list then
+				list = {}
+				s.kids[pk] = list
+			end
+			local dup = false
+			for _, k in ipairs(list) do
+				dup = dup or k.u == r.uuid
+			end
+			if not dup then
+				list[#list + 1] = { u = r.uuid, ts = nonempty(r.timestamp) or "", sn = (nonempty(r.rsnip) or ""):sub(1, 40) }
+			end
+		end
 		local ts = nonempty(r.timestamp)
 		if ts and (not s.last_ts or ts > s.last_ts) then
 			s.last_ts = ts
@@ -109,17 +141,22 @@ end
 
 --- Plain-data snapshot of the scan state, so a restart does not rescan from 0.
 function M:dump()
-	return { version = 1, claude_dir = self.claude_dir, files = self.files }
+	local files = {}
+	for path, e in pairs(self.files) do
+		files[path] = { size = e.size, offset = e.offset, mtime = e.mtime, s = e.s }
+	end
+	return { version = 2, claude_dir = self.claude_dir, files = files }
 end
 
 --- Restores a snapshot made by dump(); ignores anything of another version.
 function M:load(data)
-	if type(data) ~= "table" or data.version ~= 1 or data.claude_dir ~= self.claude_dir or type(data.files) ~= "table" then
+	if type(data) ~= "table" or data.version ~= 2 or data.claude_dir ~= self.claude_dir or type(data.files) ~= "table" then
 		return false
 	end
 	for path, e in pairs(data.files) do
 		if type(e) == "table" and type(e.s) == "table" and tonumber(e.offset) and tonumber(e.size) then
 			e.s.cwds = type(e.s.cwds) == "table" and e.s.cwds or {}
+			e.s.kids = type(e.s.kids) == "table" and e.s.kids or {}
 			self.files[path] = e
 		end
 	end
@@ -146,9 +183,73 @@ function M:list()
 	return out
 end
 
+--- Lists subagent meta files: path -> { size, mtime }.
+function M:list_agents()
+	local r = self.exec({
+		"find",
+		self.claude_dir .. "/projects",
+		"-mindepth", "4", "-maxdepth", "4",
+		"-path", "*/subagents/agent-*.meta.json",
+		"-exec", "stat", "-f", "%z %m %N", "{}", "+",
+	}, { timeout = 30 })
+	local out = {}
+	if not r then
+		return out
+	end
+	for size, mtime, path in r.stdout:gmatch("(%d+) (%d+) ([^\n]+)") do
+		out[path] = { size = tonumber(size), mtime = tonumber(mtime) }
+	end
+	return out
+end
+
+local function read_agent(self, path)
+	local sid, aid = path:match("/([^/]+)/subagents/agent%-([^/]+)%.meta%.json$")
+	if not sid then
+		return nil
+	end
+	local text = self.read_file(path)
+	local m = text and json.decode(text)
+	if type(m) ~= "table" then
+		m = {}
+	end
+	local function str(v, n)
+		return type(v) == "string" and v:gsub("[%c]+", " "):sub(1, n) or ""
+	end
+	return sid, {
+		id = aid,
+		type = str(m.agentType, 40),
+		desc = str(m.description, 120),
+		finished = m.finished == true,
+		depth = tonumber(m.spawnDepth),
+	}
+end
+
+--- Incremental: only metas that are new or changed are read.
+local function scan_agents(self)
+	local listed = self:list_agents()
+	local changed = false
+	for path in pairs(self.agents) do
+		if not listed[path] then
+			self.agents[path] = nil
+			changed = true
+		end
+	end
+	for path, st in pairs(listed) do
+		local e = self.agents[path]
+		if not e or e.size ~= st.size or e.mtime ~= st.mtime then
+			local sid, a = read_agent(self, path)
+			if sid then
+				self.agents[path] = { size = st.size, mtime = st.mtime, sid = sid, a = a }
+				changed = true
+			end
+		end
+	end
+	return changed
+end
+
 local SCRIPT = 'tail -c +"$2" -- "$1" | head -c "$3" | jq -R -c -f "$4"'
 
-local function parse_chunk(self, entry, path, from, to)
+local function parse_chunk(self, entry, path, from, to, par)
 	local r = self.exec({ "/bin/sh", "-c", SCRIPT, "sh", path, tostring(from + 1), tostring(to - from), PROJECT_JQ }, { timeout = 60 })
 	if not r then
 		return
@@ -156,8 +257,39 @@ local function parse_chunk(self, entry, path, from, to)
 	for line in r.stdout:gmatch("[^\n]+") do
 		local rec = json.decode(line)
 		if type(rec) == "table" then
-			fold(entry.s, rec)
+			fold(entry.s, rec, par)
 		end
+	end
+end
+
+local function has_candidates(s)
+	for _, list in pairs(s.kids) do
+		if #list >= 2 then
+			return true
+		end
+	end
+	return false
+end
+
+--- Reads the uuid -> parentUuid graph of [0, to) into a new table.
+local function rebuild_graph(self, path, to)
+	local par = {}
+	local r = self.exec({ "/bin/sh", "-c", SCRIPT, "sh", path, "1", tostring(to), PROJECT_JQ }, { timeout = 120 })
+	for line in ((r and r.stdout) or ""):gmatch("[^\n]+") do
+		local rec = json.decode(line)
+		if type(rec) == "table" and message_types[rec.type] and not rec.isSidechain and nonempty(rec.uuid) then
+			par[rec.uuid] = nonempty(rec.parentUuid) or ""
+		end
+	end
+	return par
+end
+
+--- Keeps the graph only while the file has a branch candidate.
+local function settle_graph(self, e, path, from, tmp)
+	if not has_candidates(e.s) then
+		e.par = nil
+	elseif not e.par then
+		e.par = (from == 0 and tmp) or rebuild_graph(self, path, e.offset)
 	end
 end
 
@@ -205,14 +337,20 @@ function M:scan(budget)
 		end
 		local stop = complete_end(path, e.offset, st.size)
 		if stop and stop > e.offset then
-			parse_chunk(self, e, path, e.offset, stop)
-			spent = spent + (stop - e.offset)
+			local from = e.offset
+			local tmp = (e.par == nil and from == 0) and {} or nil
+			parse_chunk(self, e, path, from, stop, e.par or tmp)
+			spent = spent + (stop - from)
 			e.offset = stop
+			settle_graph(self, e, path, from, tmp)
 		end
 		e.size, e.mtime = st.size, st.mtime
 		changed = true
 	end
 	self.pending = #work > 0 and (budget ~= nil and spent >= budget)
+	if scan_agents(self) then
+		changed = true
+	end
 	return changed
 end
 
@@ -228,8 +366,59 @@ end
 
 --- Summaries as plain data (id -> summary), the shape lib/tree.lua reads and
 --- index.json stores. A session id found in two folders is merged.
+local function branches_of(e)
+	local s = e.s
+	if not e.par then
+		return nil
+	end
+	local leaf = s.leaf or s.last_uuid
+	local path, cur, guard = {}, leaf, 0
+	while cur and guard < 1000000 do
+		guard = guard + 1
+		if path[cur] then
+			break
+		end
+		path[cur] = true
+		local p = e.par[cur]
+		if p == nil then
+			break
+		elseif p == "" then
+			path[""] = true
+			break
+		end
+		cur = p
+	end
+	local out = {}
+	for parent, list in pairs(s.kids) do
+		if #list >= 2 and path[parent] then
+			for _, k in ipairs(list) do
+				if not path[k.u] then
+					out[#out + 1] = { uuid = k.u, ts = k.ts, snip = k.sn, parent = parent }
+				end
+			end
+		end
+	end
+	table.sort(out, function(a, b)
+		if a.ts ~= b.ts then
+			return a.ts < b.ts
+		end
+		return a.uuid < b.uuid
+	end)
+	return #out > 0 and out or nil
+end
+
 function M:export()
 	local out = {}
+	local agents = {}
+	for _, e in pairs(self.agents) do
+		agents[e.sid] = agents[e.sid] or {}
+		table.insert(agents[e.sid], e.a)
+	end
+	for _, list in pairs(agents) do
+		table.sort(list, function(a, b)
+			return a.id < b.id
+		end)
+	end
 	for path, e in pairs(self.files) do
 		local s = e.s
 		local cur = {
@@ -245,6 +434,10 @@ function M:export()
 			cwds = s.cwds,
 			last_cwd = last_cwd(s),
 			continued_in = s.continued_in,
+			n = s.n,
+			first_ts = s.first_ts,
+			branches = branches_of(e),
+			agents = agents[s.id],
 		}
 		local prev = out[s.id]
 		if not prev then

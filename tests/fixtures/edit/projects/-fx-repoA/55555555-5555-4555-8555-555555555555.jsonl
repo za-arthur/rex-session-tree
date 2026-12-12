@@ -1,0 +1,9 @@
+{"type":"user","uuid":"u1","parentUuid":null,"isSidechain":false,"timestamp":"2026-02-01T13:00:00.000Z","cwd":"/fx/repoA","gitBranch":"main","sessionId":"55555555-5555-4555-8555-555555555555","message":{"role":"user","content":"Add a retry loop"}}
+{"type":"assistant","uuid":"a1","parentUuid":"u1","isSidechain":false,"timestamp":"2026-02-01T13:01:00.000Z","cwd":"/fx/repoA","gitBranch":"main","sessionId":"55555555-5555-4555-8555-555555555555","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}
+{"type":"user","uuid":"u2","parentUuid":"a1","isSidechain":false,"timestamp":"2026-02-01T14:02:00.000Z","cwd":"/fx/repoA","gitBranch":"main","sessionId":"55555555-5555-4555-8555-555555555555","message":{"role":"user","content":"Use exponential backoff with jitter for the retry loop"}}
+{"type":"assistant","uuid":"a2","parentUuid":"u2","isSidechain":false,"timestamp":"2026-02-01T14:03:00.000Z","cwd":"/fx/repoA","gitBranch":"main","sessionId":"55555555-5555-4555-8555-555555555555","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}
+{"type":"user","uuid":"u3","parentUuid":"a1","isSidechain":false,"timestamp":"2026-02-01T14:10:00.000Z","cwd":"/fx/repoA","gitBranch":"main","sessionId":"55555555-5555-4555-8555-555555555555","message":{"role":"user","content":"Use a fixed delay instead"}}
+{"type":"assistant","uuid":"a3","parentUuid":"u3","isSidechain":false,"timestamp":"2026-02-01T14:11:00.000Z","cwd":"/fx/repoA","gitBranch":"main","sessionId":"55555555-5555-4555-8555-555555555555","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}
+{"type":"user","uuid":"u4","parentUuid":"a3","isSidechain":false,"timestamp":"2026-02-01T14:20:00.000Z","cwd":"/fx/repoA","gitBranch":"main","sessionId":"55555555-5555-4555-8555-555555555555","message":{"role":"user","content":"Now add tests"}}
+{"type":"last-prompt","lastPrompt":"Now add tests","leafUuid":"u4"}
+{"type":"ai-title","aiTitle":"Retry loop"}

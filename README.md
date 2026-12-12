@@ -32,11 +32,37 @@ watcher, one per server.
 | Key | Action |
 | --- | --- |
 | `j` / `k`, arrows | move |
+| `g` / `G` | jump to the top / bottom |
 | `Enter` | switch to the session; resume it in place when safe (folds a group) |
 | `o` | open the session in a new split (always) |
-| `h` / `l` / `Space` | fold / unfold |
+| `f` | fork: a split running `claude --resume <id> --fork-session` in the session's latest cwd (also for a live session) |
+| `h` / `←` | fold; on a leaf or a folded row, jump to the parent |
+| `l` / `→` | unfold |
+| `Space` | toggle fold |
+| `p` | toggle an info box at the bottom (id, title, cwd, branch, first/last time, messages, live status, first/last prompt) |
+| `/` | incremental filter on title, prompt snippets and branch (case-insensitive); matches show with their ancestors. `Enter` confirms, `Esc` clears |
+| `?` | key help |
 | `r` | rescan everything |
 | `q` | hide the sidebar |
+
+The footer shows a compact hint (`↵ open  f fork  / find  ? help` at 32
+columns); the filter text is also shown in the header.
+
+Rows under a session (folds live in memory only):
+
+- `↪ (n)` a continued-in chain A, B, C collapsed into one row headed by the
+  newest session. The older ones are under `↪ earlier (n-1)` (folded by
+  default). Enter targets the head. A chain whose newer file is missing ends at
+  the last existing session and is marked `↪ (1?)`.
+- `↺ edit 14:02 "snippet"` an abandoned rewind/edit branch: a prompt that is
+  not on the path to the active leaf, where its parent had two or more real
+  user prompts (parallel tool results are not branches). Open by default. Enter
+  resumes or focuses the owning session and says "use /rewind (Esc Esc) to pick
+  this branch".
+- `» N subagents` (folded by default): one row `» <agentType>: <description>`
+  per `agent-<id>.meta.json`; `◦` marks one that has not finished. Only the
+  meta files are read, and only when they change. Enter acts on the owning
+  session.
 
 Glyphs: `●` busy, `○` idle, `◌ RO` live outside Rex (read-only, cannot be
 switched to). Enter on a live session focuses its pane (a session live outside
@@ -61,10 +87,13 @@ session's latest cwd. The footer says which happened, for example
 ```sh
 luajit cli.lua repo=/path/to/repo            # text tree
 luajit cli.lua repo=/path/to/repo json=1
+luajit cli.lua repo=/path/to/repo expand=1 width=32 filter=text snippets=1
 rex do cli.lua repo=/path/to/repo
 luajit tests/run.lua                         # tests (golden files in tests/golden)
 ```
 
 State files live in `~/.config/rex/state/rex-session-tree/`.
-Not in this version: continued-in chains, rewind branches, subagents, filter,
-mouse, auto-show, persisted folds.
+The CLI hides prompt snippets of `↺` rows unless `snippets=1`, and shows times
+in UTC (the sidebar uses the local zone).
+
+Not in this version: mouse, auto-show, persisted folds.

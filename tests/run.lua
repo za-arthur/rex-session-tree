@@ -17,6 +17,8 @@ local repo = dofile(root .. "/lib/repo.lua")
 local switch = dofile(root .. "/lib/switch.lua")
 local guard = dofile(root .. "/lib/guard.lua")
 local reconcile = dofile(root .. "/lib/reconcile.lua")
+local nav = dofile(root .. "/lib/nav.lua")
+local info = dofile(root .. "/lib/info.lua")
 
 local luajit = (arg and arg[-1]) or "luajit"
 local update = os.getenv("UPDATE") == "1"
@@ -40,7 +42,7 @@ local function sh(cmd)
 end
 
 local function cli(case, repo_path, extra)
-	return sh(string.format("%s %s/cli.lua repo=%s --claude-dir %s/tests/fixtures/%s --no-git ids=1 %s",
+	return sh(string.format("%s %s/cli.lua repo=%s --claude-dir %s/tests/fixtures/%s --no-git ids=1 snippets=1 %s",
 		luajit, root, repo_path, root, case, extra or ""))
 end
 
@@ -61,6 +63,17 @@ for _, case in ipairs({ "linear", "fork", "missing_parent", "cycle", "orphaned",
 end
 golden("multi_repoB", cli("multi", "/fx/repoB"))
 golden("fork_json", cli("fork", "/fx/repoA", "json=1"))
+
+-- M2 goldens: chains, rewind branches, fan-out, subagents (default folds, all
+-- open, and 32 columns wide)
+for _, case in ipairs({ "chain", "edit", "fanout", "subagents" }) do
+	golden(case, cli(case, "/fx/repoA"))
+	golden(case .. "_open", cli(case, "/fx/repoA", "expand=1"))
+	golden(case .. "_w32", cli(case, "/fx/repoA", "expand=1 width=32"))
+end
+golden("edit_filter", cli("edit", "/fx/repoA", "filter=EXPONENTIAL"))
+golden("chain_json", cli("chain", "/fx/repoA", "json=1"))
+golden("subagents_json", cli("subagents", "/fx/repoA", "json=1"))
 
 -- Content assertions on top of the goldens ----------------------------------
 do
@@ -113,7 +126,7 @@ local function append(path, data)
 	f:close()
 end
 
-for _, case in ipairs({ "linear", "fork", "cycle", "unknown_types", "truncated", "multi" }) do
+for _, case in ipairs({ "linear", "fork", "cycle", "unknown_types", "truncated", "multi", "chain", "edit", "fanout" }) do
 	local src = root .. "/tests/fixtures/" .. case
 	local files = sh("cd " .. src .. " && find projects -name '*.jsonl' -not -name '*.orphaned-*'"):gmatch("[^\n]+")
 	local tmp = mktmp()
@@ -204,6 +217,266 @@ do
 		fits = fits and render.width(l) <= 10
 	end
 	ok("render: lines never exceed width", fits)
+end
+
+
+-- M2 content assertions ------------------------------------------------------
+do
+	local out = cli("chain", "/fx/repoA", "expand=1")
+	ok("chain: A->B->C is one row headed by the newest, marked (3)", out:find("↪ (3) Migration part three [33333333]", 1, true) ~= nil
+		and not out:find("^.-%[11111111%]%s*\n.-%[11111111%]") and select(2, out:gsub("%[33333333%]", "")) == 1)
+	ok("chain: older segments sit under 'earlier (2)', newest first",
+		out:find("↪ earlier (2)", 1, true) ~= nil and out:find("%[22222222%].-%[11111111%]") ~= nil)
+	ok("chain: broken chain (target file missing) is its own head, marked (1?)", out:find("↪ (1?) Broken chain [44444444]", 1, true) ~= nil)
+	local d = cli("chain", "/fx/repoA")
+	ok("chain: 'earlier' is collapsed by default", d:find("▸  ↪ earlier (2)", 1, true) ~= nil and not d:find("[22222222]", 1, true))
+	ok("chain: count is logical rows", d:find("repoA (2)", 1, true) == 1)
+	out = cli("edit", "/fx/repoA")
+	ok("edit: abandoned prompt is a rewind child with time and snippet",
+		out:find('↺ edit 14:02 "Use exponential backoff with jitter', 1, true) ~= nil)
+	ok("edit: the active branch is not listed", select(2, out:gsub("↺", "")) == 1)
+	ok("edit: no snippet without snippets=1", not cli("edit", "/fx/repoA", "snippets=0"):find("exponential", 1, true))
+	out = cli("fanout", "/fx/repoA", "expand=1")
+	ok("fan-out: parallel tool_results do not produce a rewind row", not out:find("↺", 1, true))
+	out = cli("subagents", "/fx/repoA")
+	ok("subagents: group collapsed by default", out:find("▸  » 2 subagents", 1, true) ~= nil and not out:find("Explore:", 1, true))
+	out = cli("subagents", "/fx/repoA", "expand=1")
+	ok("subagents: children show type and description", out:find("» Explore: Find the index code", 1, true) ~= nil
+		and out:find("◦ » general-purpose: Run the long benchmark suite", 1, true) ~= nil)
+	ok("subagents: sidechain transcripts are not sessions", not out:find("SHOULD NOT APPEAR", 1, true) and out:find("repoA (1)", 1, true) == 1)
+end
+
+-- Branch points: tool_result fan-out is not one; cache round trip rebuilds the graph
+do
+	local function export_case(case)
+		local idx = index.new({ claude_dir = root .. "/tests/fixtures/" .. case })
+		idx:scan()
+		return idx
+	end
+	local e = export_case("edit"):export()["55555555-5555-4555-8555-555555555555"]
+	ok("index: edit fixture has one abandoned branch", e.branches and #e.branches == 1 and e.branches[1].uuid == "u2" and e.branches[1].parent == "a1")
+	ok("index: fan-out fixture has no branches", next((function()
+		local t = {}
+		for _, s in pairs(export_case("fanout"):export()) do
+			t[#t + 1] = s.branches
+		end
+		return t
+	end)()) == nil)
+	ok("index: first_ts and message count", e.first_ts == "2026-02-01T13:00:00.000Z" and e.n == 7)
+	-- restart from the persisted cache, then the file grows: same as a fresh scan
+	local tmp = mktmp()
+	sh("mkdir -p " .. tmp .. "/projects/-p && cp " .. root .. "/tests/fixtures/edit/projects/-fx-repoA/*.jsonl " .. tmp .. "/projects/-p/")
+	local idx = index.new({ claude_dir = tmp })
+	idx:scan()
+	local cache = json.decode(json.encode(idx:dump()))
+	ok("index: the graph is not persisted", next(cache.files) ~= nil and (function()
+		for _, f in pairs(cache.files) do
+			if f.par then
+				return false
+			end
+		end
+		return true
+	end)())
+	local idx2 = index.new({ claude_dir = tmp })
+	idx2:load(cache)
+	local f = sh("ls " .. tmp .. "/projects/-p/*.jsonl"):gsub("%s+$", "")
+	append(f, '{"type":"user","uuid":"u5","parentUuid":"u4","timestamp":"2026-02-01T15:00:00.000Z","cwd":"/fx/repoA","gitBranch":"main","message":{"role":"user","content":"More"}}\n')
+	append(f, '{"type":"last-prompt","lastPrompt":"More","leafUuid":"u5"}\n')
+	idx2:scan()
+	local b = idx2:export()["55555555-5555-4555-8555-555555555555"].branches
+	ok("index: after restart + growth the branch is still found", b and #b == 1 and b[1].uuid == "u2")
+	ok("index: restart + growth equals a fresh scan", stable(idx2) == export_of(tmp))
+	-- a second real prompt under a node that is NOT on the leaf path: both kids are in an abandoned branch
+	sh("rm -rf " .. tmp)
+	-- subagent metas: incremental and changed-only reads
+	tmp = mktmp()
+	sh("cp -R " .. root .. "/tests/fixtures/subagents/projects " .. tmp .. "/projects")
+	local reads = {}
+	local idx3 = index.new({ claude_dir = tmp, read_file = function(p)
+		reads[#reads + 1] = p
+		return sys.read_file(p)
+	end })
+	idx3:scan()
+	local ag = idx3:export()["77777777-7777-4777-8777-777777777777"].agents
+	ok("subagents: 2 metas, one unfinished", ag and #ag == 2 and ag[1].finished == true and ag[2].finished == false and ag[1].type == "Explore")
+	local n0 = #reads
+	idx3:scan()
+	ok("subagents: unchanged metas are not read again", #reads == n0 and n0 == 2)
+	local mp = tmp .. "/projects/-fx-repoA/77777777-7777-4777-8777-777777777777/subagents/agent-bbb222.meta.json"
+	write(mp, '{"agentType":"general-purpose","description":"Run the long benchmark suite","finished":true,"spawnDepth":1}')
+	idx3:scan()
+	ag = idx3:export()["77777777-7777-4777-8777-777777777777"].agents
+	ok("subagents: a changed meta is read again", #reads == n0 + 1 and ag[2].finished == true)
+	os.remove(mp)
+	idx3:scan()
+	ok("subagents: a removed meta leaves the index", #idx3:export()["77777777-7777-4777-8777-777777777777"].agents == 1)
+	sh("rm -rf " .. tmp)
+end
+
+-- Render / filter / folds / nav units -----------------------------------------
+do
+	local function build(case)
+		local idx = index.new({ claude_dir = root .. "/tests/fixtures/" .. case })
+		idx:scan()
+		return tree.build(idx:export(), function() return "R" end, "R")
+	end
+	local function keys(rows)
+		local t = {}
+		for i, r in ipairs(rows) do
+			t[i] = r.key or r.kind
+		end
+		return t
+	end
+	local function has(rows, kind)
+		for _, r in ipairs(rows) do
+			if r.kind == kind then
+				return true
+			end
+		end
+		return false
+	end
+	local t = build("subagents")
+	local rows = render.rows(t, {})
+	ok("folds: subagent group is collapsed by default", has(rows, "agents") and not has(rows, "agent"))
+	local folds = {}
+	local sel
+	for i, r in ipairs(rows) do
+		if r.kind == "agents" then
+			sel = i
+		end
+	end
+	ok("folds: toggle unfolds the default-collapsed group", nav.toggle(rows, sel, folds) and folds[rows[sel].key] == false)
+	rows = render.rows(t, { folds = folds })
+	ok("folds: children appear after unfolding", has(rows, "agent"))
+	for i, r in ipairs(rows) do
+		if r.kind == "agents" then
+			sel = i
+		end
+	end
+	ok("folds: toggle again folds", nav.toggle(rows, sel, folds) and folds[rows[sel].key] == true and not has(render.rows(t, { folds = folds }), "agent"))
+	-- h / l / g / G
+	folds = {}
+	nav.unfold(rows, sel, folds)
+	rows = render.rows(t, { folds = { [rows[sel].key] = false } })
+	local leaf
+	for i, r in ipairs(rows) do
+		if r.kind == "agent" then
+			leaf = leaf or i
+		end
+	end
+	local up = nav.fold(rows, leaf, {})
+	ok("nav: h on a leaf jumps to its parent group", rows[up].kind == "agents")
+	local f2 = {}
+	local same = nav.fold(rows, up, f2)
+	ok("nav: h on an open group folds it", same == up and f2[rows[up].key] == true)
+	local up2 = nav.fold(render.rows(t, { folds = f2 }), up, f2)
+	ok("nav: h on a folded group jumps to the session", render.rows(t, { folds = f2 })[up2].kind == "session")
+	ok("nav: l unfolds a folded row, no-op on an open one",
+		nav.unfold(render.rows(t, { folds = f2 }), up, f2) and f2[rows[up].key] == false and not nav.unfold(rows, up, {}))
+	ok("nav: g and G", nav.top(rows) == 1 and nav.bottom(rows) == #rows)
+	ok("nav: move skips ghosts and stops at the ends", nav.move(rows, 1, -1) == 1 and nav.move(rows, #rows, 1) == #rows and nav.move(rows, 1, 1) == 2)
+	ok("nav: edit text", nav.edit("ab", "c") == "abc" and nav.edit("abé", "\127") == "ab" and nav.edit("ab", "\1") == "ab")
+
+	-- filter: matches plus ancestors, case-insensitive, ignores folds
+	rows = render.rows(t, { filter = "BENCHMARK" })
+	local kinds = {}
+	for _, r in ipairs(rows) do
+		kinds[#kinds + 1] = r.kind
+	end
+	ok("filter: match inside a collapsed group shows its ancestors", table.concat(kinds, ",") == "group,session,agents,agent")
+	ok("filter: the sibling that does not match is hidden", not table.concat(render.lines(rows, { width = 60 }), "\n"):find("Explore", 1, true))
+	rows = render.rows(t, { filter = "agent session" })
+	ok("filter: matches the session title only, no children", #rows == 2 and rows[2].kind == "session")
+	rows = render.rows(t, { filter = "MAIN" })
+	ok("filter: matches the branch name", #rows == 2 and rows[2].kind == "session")
+	rows = render.rows(t, { filter = "zzz-nothing" })
+	ok("filter: no match -> no rows", #rows == 0)
+	local te = build("edit")
+	rows = render.rows(te, { filter = "exponential" })
+	ok("filter: matches a rewind snippet, keeps its session", #rows == 3 and rows[3].kind == "branch" and rows[2].kind == "session")
+	rows = render.rows(te, { filter = "exponential", snippets = false })
+	ok("filter: still matches the snippet when it is not displayed", #rows == 3)
+	local tc = build("chain")
+	rows = render.rows(tc, { filter = "part one" })
+	ok("filter: matches an earlier segment through its ancestors", has(rows, "segment") and has(rows, "earlier") and #rows == 4)
+	ok("filter: only the filter changes, folds untouched", #render.rows(tc, {}) < #render.rows(tc, { expand = true }))
+
+	-- continued-in cycle and self link terminate; a fork of an older segment nests under the head
+	do
+		local function sess(id, ts, extra)
+			local x = { id = id, custom = id, last_ts = ts, cwds = { ["/r"] = { ts, "main" } } }
+			for k, v in pairs(extra or {}) do
+				x[k] = v
+			end
+			return x
+		end
+		local tt = tree.build({
+			a = sess("a", "2026-01-01T00:00:00Z", { continued_in = "b" }),
+			b = sess("b", "2026-01-02T00:00:00Z", { continued_in = "a" }),
+			s = sess("s", "2026-01-03T00:00:00Z", { continued_in = "s" }),
+		}, function() return "R" end, "R")
+		local r = render.rows(tt, { expand = true })
+		local n_sessions = 0
+		for _, x in ipairs(r) do
+			n_sessions = n_sessions + ((x.kind == "session" or x.kind == "segment") and 1 or 0)
+		end
+		ok("chain: continued-in cycle and self link terminate, nothing lost", n_sessions == 3)
+		local t3 = tree.build({
+			a = sess("a", "2026-01-01T00:00:00Z", { continued_in = "b" }),
+			b = sess("b", "2026-01-02T00:00:00Z"),
+			f = sess("f", "2026-01-03T00:00:00Z", { fork_parent = "a" }),
+		}, function() return "R" end, "R")
+		local head = t3.groups[1].roots[1]
+		ok("chain: a fork of an older segment nests under the head", #t3.groups[1].roots == 1 and head.id == "b" and #head.children == 1 and head.children[1].id == "f")
+	end
+
+	-- width 32
+	for _, case in ipairs({ "chain", "edit", "subagents" }) do
+		local r = render.rows(build(case), { expand = true, live = {}, now = 1800000000 })
+		local fit = true
+		for _, l in ipairs(render.lines(r, { width = 32, ids = true })) do
+			fit = fit and render.width(l) == 32
+		end
+		ok("render: width 32 exact for " .. case, fit)
+	end
+	ok("footer: hint fits 31 columns", render.width(info.footer_hint(31)) <= 31 and info.footer_hint(31):find("?", 1, true) ~= nil)
+	ok("footer: filter text shown", info.filter_footer("abc", true, 31):find("/abc", 1, true) == 1 and render.width(info.filter_footer(string.rep("x", 60), false, 31)) <= 31)
+
+	-- info box
+	local n = tree.build({
+		["abcdef12-0000"] = { id = "abcdef12-0000", custom = "A rather long custom title for the info box test", last_ts = "2026-03-02T09:30:00Z", first_ts = "2026-03-01T08:00:00Z", n = 42,
+			first = "first prompt of the session", last_prompt = "last prompt of the session", last_cwd = "/Users/someone/projects/a/very/deep/directory/name",
+			cwds = { ["/r"] = { "2026-03-02T09:30:00Z", "feature/some-long-branch-name" } } },
+	}, function() return "R" end, "R").groups[1].roots[1]
+	for _, w in ipairs({ 28, 32, 40 }) do
+		local lines = info.lines(n, { width = w, state = "busy" })
+		local fit = true
+		for _, l in ipairs(lines) do
+			fit = fit and render.width(l) <= w
+		end
+		ok("info: fits width " .. w, fit)
+	end
+	local text = table.concat(info.lines(n, { width = 32, state = "busy" }), "\n")
+	ok("info: fields", text:find("abcdef12", 1, true) and text:find("2026-03-01 08:00", 1, true) and text:find("2026-03-02 09:30", 1, true)
+		and text:find("42", 1, true) and text:find("busy", 1, true) and text:find("feature/some", 1, true) and text:find("first prompt", 1, true)
+		and text:find("last prompt", 1, true) and text:find("/Users/someone", 1, true))
+	golden("info_w32", text .. "\n")
+	ok("info: no selection", info.lines(nil, { width = 30 })[2] == "(no session selected)")
+	ok("help: lines fit", (function()
+		for _, l in ipairs(info.help_lines(30)) do
+			if render.width(l) > 30 then
+				return false
+			end
+		end
+		return true
+	end)())
+	ok("wrap: at most N lines", #info.wrap("use /rewind (Esc Esc) to pick this branch - and more words here", 31, 3) <= 3)
+
+	-- fork command (the split path of switch.lua)
+	local c = switch.split_command("/bin/claude", "abc", true)
+	ok("fork: claude --resume <id> --fork-session", #c == 4 and c[2] == "--resume" and c[3] == "abc" and c[4] == "--fork-session")
+	c = switch.split_command("/bin/claude", "abc", false)
+	ok("resume split has no --fork-session", #c == 3)
 end
 
 -- Live: pid reuse guard -----------------------------------------------------
