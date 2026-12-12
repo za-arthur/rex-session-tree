@@ -1,0 +1,8 @@
+repoA (4)
+▾ dev
+    Spans two repos [44444444]
+▾ feature/y
+    Feature work [33333333]
+▾ main
+    Newer main (subdir) [22222222]
+    Older main [11111111]

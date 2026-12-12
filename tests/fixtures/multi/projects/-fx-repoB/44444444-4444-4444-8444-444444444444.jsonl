@@ -1,0 +1,3 @@
+{"type":"user","uuid":"u1","parentUuid":null,"isSidechain":false,"timestamp":"2026-01-03T10:00:00.000Z","cwd":"/fx/repoB","gitBranch":"main","sessionId":"44444444-4444-4444-8444-444444444444","message":{"role":"user","content":"d"}}
+{"type":"user","uuid":"u2","parentUuid":"u1","isSidechain":false,"timestamp":"2026-01-05T10:00:00.000Z","cwd":"/fx/repoA","gitBranch":"dev","sessionId":"44444444-4444-4444-8444-444444444444","message":{"role":"user","content":"moved to A"}}
+{"type":"ai-title","aiTitle":"Spans two repos","sessionId":"44444444-4444-4444-8444-444444444444"}

@@ -1,0 +1,24 @@
+ ▐▛███▛█   Claude Code v2.1.346
+▝▜██████▀  Sonnet 5.5 · Claude Enterprise
+ ▝▝   ▝▝   /tmp/proj
+
+▎ Using Sonnet 5.5 (from managed settings) · /model
+
+❯ Run exactly this bash command and nothing else: touch approved.txt
+
+⏺ Creating approved.txt file
+  ⎿  $ touch approved.txt
+
+────────────────────────────────────────────────────────────────────────────────
+ Bash command
+ Create approved.txt file
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ touch approved.txt
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and always allow access to /tmp/proj from this project
+   3. Yes, and switch to auto mode · auto mode handles these prompts for you
+   4. No
+
+ tab to amend · ctrl+x r to report unwanted prompt · esc to cancel

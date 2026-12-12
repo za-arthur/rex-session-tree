@@ -1,0 +1,6 @@
+repoA (3)
+▾ fix/other
+    Other branch work [33333333]
+▾ main
+ ▾  Parent session [11111111]
+      Forked session [22222222]

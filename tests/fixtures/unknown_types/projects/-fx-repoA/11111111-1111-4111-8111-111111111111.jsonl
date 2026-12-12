@@ -1,0 +1,9 @@
+{"type":"mode","mode":"normal","sessionId":"11111111-1111-4111-8111-111111111111"}
+{"type":"quantum-flux","data":[1,2,3],"sessionId":"11111111-1111-4111-8111-111111111111"}
+{"type":"user","uuid":"u1","parentUuid":null,"isSidechain":false,"timestamp":"2026-01-01T10:00:00.000Z","cwd":"/fx/repoA","gitBranch":"main","sessionId":"11111111-1111-4111-8111-111111111111","message":{"role":"user","content":"Hi there"}}
+this line is not json at all
+[1,2,3]
+"just a string"
+{"type":"file-history-snapshot","messageId":"u1","snapshot":{}}
+{"type":"ai-title","aiTitle":"Survives junk","sessionId":"11111111-1111-4111-8111-111111111111"}
+{"type":"future-type-with-title","customTitle":"NOPE","sessionId":"11111111-1111-4111-8111-111111111111"}

@@ -1,0 +1,5 @@
+{
+ "/fx/repoA": "/fx/repoA",
+ "/fx/repoA/sub": "/fx/repoA",
+ "/fx/repoB": "/fx/repoB"
+}

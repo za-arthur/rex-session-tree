@@ -1,0 +1,8 @@
+repoA (4)
+▾ main
+   ⑂ from 44444444 (cycle)
+    Self fork [44444444]
+   ⑂ from 22222222 (cycle)
+ ▾  Cycle A [11111111]
+   ▾  Cycle C [33333333]
+        Cycle B [22222222]

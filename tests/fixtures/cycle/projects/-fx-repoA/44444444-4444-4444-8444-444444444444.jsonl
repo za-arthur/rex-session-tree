@@ -1,0 +1,2 @@
+{"type":"user","uuid":"u4","parentUuid":null,"isSidechain":false,"timestamp":"2026-01-04T10:00:00.000Z","cwd":"/fx/repoA","gitBranch":"main","sessionId":"44444444-4444-4444-8444-444444444444","message":{"role":"user","content":"w"},"forkedFrom":{"sessionId":"44444444-4444-4444-8444-444444444444","messageUuid":"u4"}}
+{"type":"ai-title","aiTitle":"Self fork","sessionId":"44444444-4444-4444-8444-444444444444"}

@@ -1,0 +1,4 @@
+repoA (1)
+▾ main
+   ⑂ from 11111111 (missing)
+    Fork of a deleted session [22222222]

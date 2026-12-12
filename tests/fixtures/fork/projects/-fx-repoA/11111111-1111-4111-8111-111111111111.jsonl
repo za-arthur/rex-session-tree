@@ -1,0 +1,3 @@
+{"type":"user","uuid":"u1","parentUuid":null,"isSidechain":false,"timestamp":"2026-01-01T10:00:00.000Z","cwd":"/fx/repoA","gitBranch":"main","sessionId":"11111111-1111-4111-8111-111111111111","message":{"role":"user","content":"Parent prompt"}}
+{"type":"assistant","uuid":"a1","parentUuid":"u1","isSidechain":false,"timestamp":"2026-01-01T10:01:00.000Z","cwd":"/fx/repoA","gitBranch":"main","sessionId":"11111111-1111-4111-8111-111111111111","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}
+{"type":"ai-title","aiTitle":"Parent session","sessionId":"11111111-1111-4111-8111-111111111111"}

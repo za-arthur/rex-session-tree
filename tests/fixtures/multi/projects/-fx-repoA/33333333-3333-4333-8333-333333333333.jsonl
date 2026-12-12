@@ -1,0 +1,2 @@
+{"type":"user","uuid":"u1","parentUuid":null,"isSidechain":false,"timestamp":"2026-01-04T10:00:00.000Z","cwd":"/fx/repoA","gitBranch":"feature/y","sessionId":"33333333-3333-4333-8333-333333333333","message":{"role":"user","content":"c"}}
+{"type":"ai-title","aiTitle":"Feature work","sessionId":"33333333-3333-4333-8333-333333333333"}

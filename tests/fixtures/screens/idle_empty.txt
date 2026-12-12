@@ -1,0 +1,24 @@
+
+ ▐▛███▛█   Claude Code v2.1.346
+▝▜██████▀  Sonnet 5.5 · Claude Enterprise
+ ▝▝   ▝▝   /tmp/proj
+
+▎ Using Sonnet 5.5 (from managed settings) · /model
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────
+❯ Try "edit <filepath> to…"
+────────────────────────────────────────────────────────────────────────────────
+  Sonnet 5.5 | tokens: 0 in / 0 out | ctx: -
+  ⏸ manual mode on
