@@ -13,39 +13,40 @@ local function norm(s)
 end
 M._norm = norm
 
---- Returns sessionId -> { pid, status, kind, cwd, name, state } where state is
---- "busy" or "idle". opts.claude_dir, opts.exec.
-function M.read(opts)
-	opts = opts or {}
-	local exec = opts.exec or sys.exec
-	local sdir = (opts.claude_dir or (sys.home .. "/.claude")) .. "/sessions"
-	local listing = exec({ "ls", "-1", sdir })
-	local found, pids = {}, {}
-	if listing and listing.stdout then
-		for name in listing.stdout:gmatch("[^\n]+") do
-			-- Only <pid>.json; <pid>.<hash>.key files are never opened.
-			local pid = name:match("^(%d+)%.json$")
-			if pid and tonumber(pid) <= 99999 then
-				local text = (opts.read_file or sys.read_file)(sdir .. "/" .. name)
-				local s = text and json.decode(text)
-				if type(s) == "table" and s.sessionId and tonumber(s.pid) == tonumber(pid) then
-					found[#found + 1] = s
-					pids[#pids + 1] = pid
-				end
-			end
-		end
+--- The pid of a sessions-folder file name, only for <pid>.json; the
+--- <pid>.<hash>.key files (and anything else) give nil and are never opened.
+function M.pid_of_name(name)
+	local pid = tostring(name):match("^(%d+)%.json$")
+	if pid and tonumber(pid) <= 99999 then
+		return pid
 	end
-	if #found == 0 then
-		return {}
+end
+
+--- Decoded sessions-file text -> the session table, or nil when it is not a
+--- valid file of that pid.
+function M.decode_file(pid, text)
+	local s = text and json.decode(text)
+	if type(s) == "table" and s.sessionId and tonumber(s.pid) == tonumber(pid) then
+		return s
 	end
-	local ps = exec({ "env", "TZ=UTC", "ps", "-o", "pid=,lstart=", "-p", table.concat(pids, ",") })
+end
+
+--- Output of `ps -o pid=,lstart=` -> pid -> normalised start time.
+function M.parse_ps(stdout)
 	local started = {}
-	for line in ((ps and ps.stdout) or ""):gmatch("[^\n]+") do
+	for line in (stdout or ""):gmatch("[^\n]+") do
 		local pid, lstart = line:match("^%s*(%d+)%s+(.-)%s*$")
 		if pid then
 			started[tonumber(pid)] = norm(lstart)
 		end
 	end
+	return started
+end
+
+--- found: decoded session tables; started: from parse_ps. The pid-reuse guard
+--- happens here: a session only counts when its process still started when the
+--- file says.
+function M.build(found, started)
 	local out = {}
 	for _, s in ipairs(found) do
 		local actual = started[tonumber(s.pid)]
@@ -62,6 +63,40 @@ function M.read(opts)
 		end
 	end
 	return out
+end
+
+M.PS_ARGV = { "env", "TZ=UTC", "ps", "-o", "pid=,lstart=", "-p" }
+
+--- Returns sessionId -> { pid, status, kind, cwd, name, state } where state is
+--- "busy" or "idle". opts.claude_dir, opts.exec.
+function M.read(opts)
+	opts = opts or {}
+	local exec = opts.exec or sys.exec
+	local sdir = (opts.claude_dir or (sys.home .. "/.claude")) .. "/sessions"
+	local listing = exec({ "ls", "-1", sdir })
+	local found, pids = {}, {}
+	if listing and listing.stdout then
+		for name in listing.stdout:gmatch("[^\n]+") do
+			local pid = M.pid_of_name(name)
+			if pid then
+				local s = M.decode_file(pid, (opts.read_file or sys.read_file)(sdir .. "/" .. name))
+				if s then
+					found[#found + 1] = s
+					pids[#pids + 1] = pid
+				end
+			end
+		end
+	end
+	if #found == 0 then
+		return {}
+	end
+	local argv = {}
+	for i, a in ipairs(M.PS_ARGV) do
+		argv[i] = a
+	end
+	argv[#argv + 1] = table.concat(pids, ",")
+	local ps = exec(argv)
+	return M.build(found, M.parse_ps(ps and ps.stdout))
 end
 
 --- Adds block info to the live map. blocks: block_id -> { pids = set,

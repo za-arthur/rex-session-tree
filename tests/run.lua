@@ -19,6 +19,13 @@ local guard = dofile(root .. "/lib/guard.lua")
 local reconcile = dofile(root .. "/lib/reconcile.lua")
 local nav = dofile(root .. "/lib/nav.lua")
 local info = dofile(root .. "/lib/info.lua")
+local dash = dofile(root .. "/lib/dash.lua")
+local tui = dofile(root .. "/lib/tui.lua")
+local linebuf = dofile(root .. "/lib/linebuf.lua")
+local sched = dofile(root .. "/lib/sched.lua")
+local jobs_mod = dofile(root .. "/lib/jobs.lua")
+local livemap = dofile(root .. "/lib/livemap.lua")
+local livefeed = dofile(root .. "/lib/livefeed.lua")
 
 local luajit = (arg and arg[-1]) or "luajit"
 local update = os.getenv("UPDATE") == "1"
@@ -608,6 +615,169 @@ do
 	ok("clear keys: ctrl-e, 20x ctrl-k, 20x ctrl-u, no esc", switch._clear_keys():sub(1, 1) == "\5" and #switch._clear_keys() == 41 and not switch._clear_keys():find("\27", 1, true))
 end
 
+-- Dashboard (float): pure parts ------------------------------------------------
+do
+	-- layout by width
+	local l69, l70, l100, l200 = dash.layout(69), dash.layout(70), dash.layout(100), dash.layout(200)
+	ok("dash layout: 69 columns -> single column", not l69.wide and l69.tree_w == 68 and l69.info_w == 0)
+	ok("dash layout: 70 columns -> two columns", l70.wide)
+	ok("dash layout: 100 columns split ~60/40", l100.wide and l100.width == 99 and l100.tree_w == 59 and l100.tree_w + l100.sep + l100.info_w == 99)
+	ok("dash layout: 200 columns still fills the width", l200.tree_w + l200.sep + l200.info_w == l200.width)
+	ok("dash info: column on by default when wide, box off when narrow", dash.info_visible(true, nil) and not dash.info_visible(false, nil))
+	ok("dash info: p toggles both", dash.toggle_info(true, nil) == false and dash.toggle_info(false, nil) == true and dash.toggle_info(true, false) == true)
+
+	-- window state from the origin pane plus the live map
+	local view = { windows = {
+		{ window_id = "W1", layers = { { kind = "tiled", blocks = {
+			{ block_id = "B1", creator_name = "com.superlogical.terminal", label = "shell" },
+			{ block_id = "B2", creator_name = "com.superlogical.terminal", label = "shell" },
+			{ block_id = "SB", creator_name = "com.superlogical.terminal", label = "Session Tree" },
+			{ block_id = "X", creator_name = "other", label = "shell" } } },
+		  { kind = "float", layer_id = "L1", blocks = { { block_id = "DB", creator_name = "com.superlogical.terminal", label = "Session Tree Dashboard" } } } } },
+		{ window_id = "W2", layers = { { kind = "tiled", blocks = { { block_id = "B3", creator_name = "com.superlogical.terminal", label = "shell" } } } } } } }
+	local entries = dash.terminal_blocks(view, "S1")
+	ok("dash blocks: terminals only, no sidebar or dashboard", #entries == 3 and entries[1].block_id == "B1" and entries[3].window_id == "W2")
+	local procs = { B1 = { foreground = { pid = 11 }, ancestors = { { pid = 10 } } }, B2 = { foreground = { pid = 21 } }, B3 = { foreground = { pid = 31 } } }
+	local blocks = dash.blocks_map(entries, procs)
+	ok("dash blocks: pids of foreground and ancestors", blocks.B1.pids[11] and blocks.B1.pids[10] and blocks.B2.pids[21] and blocks.B1.window_id == "W1")
+	local lv = {
+		C1 = { pid = 10, status = "idle", cwd = "/r", state = "idle" },
+		C2 = { pid = 99, status = "busy", cwd = "/r", state = "busy" },
+	}
+	live.attach_blocks(lv, blocks)
+	ok("dash live: joined by pid, unmatched is read-only", lv.C1.block_id == "B1" and lv.C1.window_id == "W1" and lv.C2.state == "ro")
+	local ws = dash.window_state("B1", blocks, "Wx")
+	ok("dash window state: origin is the last work block", ws.window_id == "W1" and ws.last_work_block == "B1")
+	ws = dash.window_state("GONE", blocks, "Wx")
+	ok("dash window state: unknown origin -> passed window, no anchor", ws.window_id == "Wx" and ws.last_work_block == nil)
+	-- the plan works from that state: in place into the idle Claude of the origin pane, no watcher
+	local plan = switch.plan({ id = "OLD", last_cwd = "/r" }, lv, dash.window_state("B1", blocks, "W1"))
+	ok("dash plan: idle claude in the origin pane -> inplace", plan.action == "inplace" and plan.block == "B1" and plan.id == "C1")
+	plan = switch.plan({ id = "OLD", last_cwd = "/r" }, lv, dash.window_state("B2", blocks, "W1"))
+	ok("dash plan: origin pane without claude, one claude in the tab -> still that one", plan.action == "inplace" and plan.block == "B1")
+	lv.C1.status = "busy"
+	plan = switch.plan({ id = "OLD", last_cwd = "/r" }, lv, dash.window_state("B1", blocks, "W1"))
+	ok("dash plan: busy -> split", plan.action == "split" and plan.reason == "busy")
+	plan = switch.plan({ id = "C2", last_cwd = "/r" }, lv, dash.window_state("B1", blocks, "W1"))
+	ok("dash plan: live outside Rex -> refuse", plan.action == "refuse")
+
+	-- origin, float, size
+	ok("dash origin: the focused pane", dash.pick_origin(view.windows[1], "B2") == "B2")
+	ok("dash origin: focused sidebar -> first work pane", dash.pick_origin(view.windows[1], "SB") == "B1")
+	ok("dash origin: focused dashboard -> first work pane", dash.pick_origin(view.windows[1], "DB") == "B1")
+	ok("dash origin: nothing usable -> nil", dash.pick_origin({ layers = { { kind = "tiled", blocks = { { block_id = "SB", creator_name = "com.superlogical.terminal", label = "Session Tree" } } } } }, "SB") == nil)
+	local lid, bid = dash.find_float(view.windows[1])
+	ok("dash float: found by label", lid == "L1" and bid == "DB" and dash.find_float(view.windows[2]) == nil)
+	local layout = { rect = { 0, 0, 1, 1 }, split = { before = { rect = { 0, 0, 0.5, 1 }, block_id = "B1" }, after = { rect = { 0.5, 0, 0.5, 1 }, block_id = "B2" } } }
+	local rect = dash.find_rect(layout, "B2")
+	ok("dash rect: found in a split", rect and rect[1] == 0.5 and dash.find_rect(layout, "nope") == nil)
+	local wc, wr = dash.window_cells({ columns = 100, rows = 50 }, rect)
+	ok("dash window cells from a half-width pane", wc == 200 and wr == 50)
+	local b = dash.bounds(200, 60, 100, 30)
+	ok("dash bounds: 100x30 centred in 200x60", b[1] == 0.25 and b[2] == 0.25 and b[3] == 0.5 and b[4] == 0.5)
+	b = dash.bounds(80, 24, 100, 30)
+	ok("dash bounds: clamped to a small window, inside it", b[3] < 1 and b[4] < 1 and b[1] + b[3] <= 1 and b[2] + b[4] <= 1 and b[3] >= 0.95 - 0.03)
+	b = dash.bounds(101, 31, 100, 30)
+	ok("dash bounds: never past the edge", b[1] >= 0 and b[1] + b[3] <= 1 and b[2] + b[4] <= 1)
+
+	-- after an action
+	local d = dash.after_action("resumed in pane", false, "B1", "S1")
+	ok("dash after: success closes and focuses the target", d.close and d.focus_block == "B1" and d.focus_session == "S1")
+	d = dash.after_action("live outside Rex (pid 5) - read-only", true)
+	ok("dash after: refusal keeps it open with the message", not d.close and d.err and d.message:find("read-only", 1, true))
+	d = dash.after_action("busy -> opened split", false, "B9", "S1")
+	ok("dash after: a split closes it and focuses the split", d.close and d.focus_block == "B9")
+
+	-- scan order
+	local cached = {
+		["/c/projects/-w-other-place/a.jsonl"] = { cwds = { ["/w/other/place"] = {} } },
+		["/c/projects/-x-unrelated/b.jsonl"] = { cwds = { ["/x/unrelated"] = {} } },
+	}
+	local pref = dash.prefer("/home/u/repo/.git", "/home/u/repo/sub", cached, function(cwd)
+		return cwd == "/w/other/place" and "/home/u/repo/.git" or nil
+	end)
+	ok("dash prefer: slug of the repo folder", pref("/c/projects/-home-u-repo/x.jsonl"))
+	ok("dash prefer: worktree below the repo folder", pref("/c/projects/-home-u-repo--worktrees-feat/x.jsonl"))
+	ok("dash prefer: cached cwd in the repo", pref("/c/projects/-w-other-place/z.jsonl"))
+	ok("dash prefer: unrelated folder is later", not pref("/c/projects/-x-unrelated/b.jsonl"))
+	ok("dash repo root / slug / pwd", dash.repo_root("/a/b/.git") == "/a/b" and dash.repo_root("cwd:/a/c") == "/a/c" and dash.slug("/a/b.c_d") == "-a-b-c-d"
+		and dash.pwd_path("file://host/Users/me/a%20b") == "/Users/me/a b" and dash.pwd_path("bogus") == nil)
+	local scan_idx = index.new({ claude_dir = root .. "/tests/fixtures/multi" })
+	scan_idx:scan(nil, { filter = function(path) return path:find("nothing-matches", 1, true) ~= nil end })
+	ok("index: scan filter reads only accepted files", next(scan_idx:export()) == nil)
+	scan_idx:scan()
+	ok("index: scan without a filter reads the rest", next(scan_idx:export()) ~= nil)
+
+	-- keys shared with the sidebar (tui.common_key)
+	local P = { rows = { { kind = "group", key = "g1", foldable = true, folded = false }, { kind = "session", key = "n:1" }, { kind = "session", key = "n:2" } }, sel = 1, folds = {}, filter = "", filtering = false }
+	ok("keys: j moves down", tui.common_key(P, "j") and P.sel == 2 and P.selected_key == "n:1")
+	tui.common_key(P, "G")
+	ok("keys: G bottom, g top", P.sel == 3 and tui.common_key(P, "g") and P.sel == 1)
+	tui.common_key(P, "h")
+	ok("keys: h folds a group", P.folds.g1 == true)
+	ok("keys: Esc without a filter is not consumed (the caller closes)", not tui.common_key(P, "esc") and not tui.common_key(P, "q") and not tui.common_key(P, "\r"))
+	tui.common_key(P, "/")
+	tui.common_key(P, "a")
+	tui.common_key(P, "b")
+	ok("keys: / starts a filter and typing edits it", P.filtering and P.filter == "ab")
+	tui.common_key(P, "\127")
+	ok("keys: backspace edits", P.filter == "a")
+	tui.common_key(P, "q")
+	ok("keys: q while typing is text", P.filter == "aq" and P.filtering)
+	tui.common_key(P, "\r")
+	ok("keys: Enter confirms the filter", not P.filtering and P.filter == "aq")
+	ok("keys: Esc with a filter set clears it and is consumed", tui.common_key(P, "esc") and P.filter == "" and not tui.common_key(P, "esc"))
+	P.filter = "x"
+	tui.common_key(P, "/")
+	tui.common_key(P, "esc")
+	ok("keys: Esc while typing clears it", P.filter == "" and not P.filtering)
+
+	-- frame: wide with the info column (golden), narrow, help
+	local fx = index.new({ claude_dir = root .. "/tests/fixtures/chain" })
+	fx:scan()
+	local rr = repo.new({ no_git = true, map = repo.load_map(root .. "/tests/fixtures/chain/repo-map.json") })
+	local t = tree.build(fx:export(), function(cwd) return rr:key(cwd) end, "/fx/repoA")
+	local rows = render.rows(t, { expand = true, now = 1773100800, snippets = false, live = { ["33333333-3333-3333-3333-333333333333"] = { state = "busy" } } })
+	local sel
+	for i, r in ipairs(rows) do
+		if r.kind == "session" and not sel then
+			sel = i
+		end
+	end
+	local function frame(cols, nrows, extra)
+		local o = { cols = cols, rows = nrows, color = false, rows_r = rows, sel = sel, node = rows[sel].node, state = "busy", utc_offset = 0,
+			header = dash.header({ repo = "/fx/repoA", label = "repoA", branch = "main", count = t.count, scanning = true }),
+			footer = dash.footer({}, dash.layout(cols).width) }
+		for k, v in pairs(extra or {}) do
+			o[k] = v
+		end
+		return dash.frame(o)
+	end
+	local f100 = frame(100, 14)
+	local fit = #f100.lines == 14
+	for _, l in ipairs(f100.lines) do
+		fit = fit and render.width(l) <= 99
+	end
+	ok("dash frame: 100x14 has exactly 14 lines, none wider than 99", fit)
+	ok("dash frame: info column beside the tree", f100.lines[3]:find(" │ ", 1, true) and table.concat(f100.lines, "\n"):find("─ info ", 1, true))
+	golden("dash_w100", table.concat(f100.lines, "\n") .. "\n")
+	local f60 = frame(60, 14)
+	local fit60 = #f60.lines == 14
+	for _, l in ipairs(f60.lines) do
+		fit60 = fit60 and render.width(l) <= 59
+	end
+	ok("dash frame: 60 columns is a single column, no info box", fit60 and not table.concat(f60.lines, "\n"):find("│", 1, true) and not table.concat(f60.lines, "\n"):find("─ info ", 1, true))
+	local f60p = frame(60, 14, { show_info = true })
+	ok("dash frame: narrow with p shows the info box", table.concat(f60p.lines, "\n"):find("─ info ", 1, true) ~= nil and #f60p.lines == 14)
+	local fh = frame(100, 20, { show_help = true })
+	ok("dash frame: help replaces the info column", table.concat(fh.lines, "\n"):find("─ keys ", 1, true) and table.concat(fh.lines, "\n"):find("close", 1, true))
+	local fhide = frame(100, 14, { show_info = false })
+	ok("dash frame: p hides the column", not table.concat(fhide.lines, "\n"):find("─ info ", 1, true))
+	ok("dash header: pieces", dash.header({ repo = "k", label = "r", branch = "main", count = 3, scanning = true }) == "r · main · 3 sessions · scanning..."
+		and dash.header({ repo = "k", label = "r", count = 1 }) == "r · 1 session" and dash.header({}):find("no repo", 1, true) ~= nil)
+	ok("dash footer: hint fits", render.width(dash.footer_hint(99)) <= 99 and render.width(dash.footer_hint(31)) <= 31 and render.width(dash.footer_hint(59)) <= 59)
+end
+
 -- JSON / repo ---------------------------------------------------------------
 do
 	local v = json.decode('{"a":[1,2,{"b":null}],"c":"d\\u00e9"}')
@@ -616,6 +786,322 @@ do
 	ok("repo label", repo.label("/home/u/proj/.git") == "proj" and repo.label("cwd:/tmp/foo") == "foo")
 	local r = repo.new()
 	ok("repo: not a git dir -> cwd key", r:key("/nonexistent/dir") == "cwd:/nonexistent/dir")
+end
+
+
+-- Async machinery (line buffer, jobs, sched, live map/feed, async scan) -----------
+do
+	-- line buffering of chunked output
+	local b = linebuf.new()
+	local got = {}
+	for _, c in ipairs({ "ab", "c\nde", "f\n\ng", "h\r\nij", "" }) do
+		for _, l in ipairs(b:feed(c)) do
+			got[#got + 1] = l
+		end
+	end
+	ok("linebuf: lines across chunk boundaries, CRLF, empty lines", table.concat(got, "|") == "abc|def|gh" and b:flush() == "ij" and b:flush() == nil)
+	local b2 = linebuf.new()
+	local one = b2:feed("x\ny\nz")
+	ok("linebuf: several lines in a chunk, partial kept", #one == 2 and one[2] == "y" and b2:flush() == "z")
+
+	-- a fake process starter: runs the command at once (headless), hands the output
+	-- over in small chunks, and reports running() = false from the second poll on.
+	local spawned, killed = {}, {}
+	local function fake_spawn(chunk_size, late)
+		return function(argv, o)
+			local r = sys.exec(argv, { cwd = o.cwd })
+			if not r then
+				return nil, "no exec"
+			end
+			local polls = 0
+			local h = { pid = #spawned + 1 }
+			spawned[#spawned + 1] = argv
+			local text = r.stdout
+			local pos = 1
+			local function emit_all()
+				while pos <= #text do
+					o.on_stdout(text:sub(pos, pos + chunk_size - 1))
+					pos = pos + chunk_size
+				end
+			end
+			if not late then
+				emit_all()
+			end
+			function h.running()
+				polls = polls + 1
+				if polls >= 2 and late and pos <= #text then
+					emit_all() -- output that arrives after the process is gone, before the grace tick ends
+				end
+				return polls < 2
+			end
+			function h.result()
+				return { ok = r.ok, code = r.code }
+			end
+			function h.kill()
+				killed[#killed + 1] = h.pid
+			end
+			return h
+		end
+	end
+	local function run_all(jobs, max)
+		for _ = 1, max or 1000 do
+			jobs:tick(8)
+			jobs:drain(function() return true end)
+			if jobs:busy() == 0 then
+				return true
+			end
+		end
+		return false
+	end
+
+	-- jobs: output, order, limits
+	local jobs = jobs_mod.new({ spawn = fake_spawn(3), limits = { a = 1 }, default_limit = 2 })
+	local lines, order = {}, {}
+	jobs:submit({ kind = "a", argv = { "printf", "one\ntwo\nthree" }, on_line = function(l) lines[#lines + 1] = l end, on_done = function(res) order[#order + 1] = "first:" .. tostring(res.ok) end })
+	jobs:submit({ kind = "a", argv = { "printf", "x\n" }, on_line = function(l) lines[#lines + 1] = l end, on_done = function() order[#order + 1] = "second" end })
+	jobs:tick(8)
+	ok("jobs: limit per kind keeps the second one queued", #spawned == 1 and jobs:busy("a") == 2)
+	ok("jobs: finishes, lines complete (incl. the last one without newline), in order", run_all(jobs) and (function() table.sort(lines) return table.concat(lines, ",") == "one,three,two,x" end)() and table.concat(order, ",") == "first:true,second")
+	-- late output after running() turned false is still delivered (grace tick)
+	local jl = jobs_mod.new({ spawn = fake_spawn(4, true) })
+	local late = {}
+	jl:submit({ kind = "k", argv = { "printf", "alpha\nbeta\n" }, on_line = function(l) late[#late + 1] = l end })
+	ok("jobs: output arriving after the process ended is not lost", run_all(jl) and table.concat(late, ",") == "alpha,beta")
+	-- bounded drain
+	local jb = jobs_mod.new({ spawn = fake_spawn(100) })
+	local seen = 0
+	jb:submit({ kind = "k", argv = { "printf", "1\n2\n3\n4\n5\n6\n" }, on_line = function() seen = seen + 1 end })
+	jb:tick(); jb:tick()
+	local left = 2
+	jb:drain(function()
+		left = left - 1
+		return left >= 0
+	end)
+	ok("jobs: drain stops when time is up and resumes later", seen == 2 and jb:busy() == 1 and run_all(jb) and seen == 6)
+	-- front of the queue, failure, kill_all
+	local jf = jobs_mod.new({ spawn = fake_spawn(100), default_limit = 1 })
+	local ran = {}
+	for _, n in ipairs({ "x", "y" }) do
+		jf:submit({ kind = "k", argv = { "printf", n }, on_line = function(l) ran[#ran + 1] = l end })
+	end
+	jf:submit({ kind = "k", argv = { "printf", "front" }, front = true, on_line = function(l) ran[#ran + 1] = l end })
+	run_all(jf)
+	ok("jobs: front jobs go first", table.concat(ran, ",") == "front,x,y")
+	local failed
+	local jx = jobs_mod.new({ spawn = fake_spawn(10) })
+	jx:submit({ kind = "k", argv = { "sh", "-c", "exit 3" }, on_done = function(r) failed = r end })
+	run_all(jx)
+	ok("jobs: a failing command reports ok=false and the code", failed and failed.ok == false and failed.code == 3)
+	local jk = jobs_mod.new({ spawn = fake_spawn(10, true) })
+	local kdone
+	jk:submit({ kind = "k", argv = { "printf", "a\n" }, on_done = function(r) kdone = r end })
+	jk:submit({ kind = "k", argv = { "printf", "b\n" } })
+	jk:tick()
+	jk:kill_all()
+	local after
+	jk:submit({ kind = "k", argv = { "printf", "c\n" }, on_done = function(r) after = r end })
+	ok("jobs: kill_all kills the running ones, drops the queue, later submits do nothing", #killed >= 1 and jk:busy() == 0 and after and after.killed == true and kdone == nil and #jk:pids() == 0)
+	local js = jobs_mod.new({ spawn = function() return nil, "boom" end })
+	local sres
+	js:submit({ kind = "k", argv = { "x" }, on_done = function(r) sres = r end })
+	run_all(js)
+	ok("jobs: a command that cannot start ends with ok=false", sres and sres.ok == false and sres.err == "boom")
+
+	-- sched
+	local t = 0
+	local function clk() return t end
+	local q = sched.quiet(clk, 0.3)
+	ok("sched.quiet: quiet at the start, not right after a key, quiet again after the window", q:is_quiet() and (function() q:touch() return not q:is_quiet() end)() and (function() t = t + 0.31 return q:is_quiet() end)())
+	t = 100
+	local d = sched.debounce(clk, 30)
+	ok("sched.debounce: nothing to do until marked", d:due() == false)
+	d:mark()
+	ok("sched.debounce: due when marked and the interval has passed", d:due() == true)
+	d:done()
+	d:mark()
+	ok("sched.debounce: not again within the interval, but forced at close", d:due() == false and d:due(true) == true)
+	t = t + 31
+	ok("sched.debounce: due again after the interval", d:due() == true)
+	d:done()
+	ok("sched.debounce: done clears it", d:due(true) == false)
+	local g1, g2 = sched.gen(), sched.gen()
+	local runs = 0
+	local der = sched.derived({ g1, g2 }, function() runs = runs + 1 end, clk, 1)
+	ok("sched.derived: runs the first time, not again until a dependency moves", der:update() and not der:update() and runs == 1)
+	g2:bump()
+	ok("sched.derived: min interval delays a rerun, force skips it", not der:update() and der:stale() and der:update(true) and runs == 2)
+	g1:bump()
+	t = t + 2
+	ok("sched.derived: reruns after the interval", der:update() and runs == 3 and not der:update())
+	local errs = {}
+	local wq = sched.queue(function(m) errs[#errs + 1] = m end)
+	local order2 = {}
+	wq:push(function() order2[#order2 + 1] = 1 end)
+	wq:push(function() error("bad") end)
+	wq:push(function() order2[#order2 + 1] = 3 end)
+	wq:push(function() order2[#order2 + 1] = 4 end)
+	local allowed = 3
+	local ran_n = wq:run(function() allowed = allowed - 1 return allowed >= 0 end)
+	ok("sched.queue: runs units in order while there is time, errors reported, the rest waits", ran_n == 3 and #errs == 1 and wq:size() == 1 and table.concat(order2, ",") == "1,3")
+	wq:run(function() return true end)
+	ok("sched.queue: resumes where it stopped", wq:size() == 0 and table.concat(order2, ",") == "1,3,4")
+
+	-- live map from events
+	local lm = livemap.new()
+	local need = lm:set_session("s1", { { block_id = "b1", window_id = "w1" }, { block_id = "b2", window_id = "w1" } })
+	ok("livemap: new blocks need a probe", #need == 2 and lm.gen > 0)
+	ok("livemap: process result sets the pids; same pids again changes nothing", lm:on_process("b1", "s1", { pid = 10 }, { { pid = 9 } }) == true and lm.blocks.b1.pids[9] and lm:on_process("b1", "s1", { pid = 10 }, { { pid = 9 } }) == false)
+	local g = lm.gen
+	ok("livemap: set_session keeps known pids and asks only for unprobed blocks", (function()
+		local n = lm:set_session("s1", { { block_id = "b1", window_id = "w1" }, { block_id = "b2", window_id = "w1" } })
+		return #n == 1 and n[1] == "b2" and lm.blocks.b1.pids[10] and lm.gen == g
+	end)())
+	ok("livemap: a process event of an unknown block is kept and flagged", lm:on_process("b9", "s1", { pid = 77 }) == "unknown" and lm.blocks.b9.pids[77] and lm:missing_windows()[1] == "s1")
+	lm:set_session("s1", { { block_id = "b1", window_id = "w1" }, { block_id = "b2", window_id = "w2" } })
+	ok("livemap: the view drops blocks that are not terminals of ours and follows moves", lm.blocks.b9 == nil and lm.blocks.b2.window_id == "w2")
+	ok("livemap: block_closed and drop_session", lm:on_closed("b1") and not lm:on_closed("b1") and lm:drop_session("s1") and next(lm.blocks) == nil)
+
+	-- live feed: sessions files read only when changed, ps guard, key files never opened
+	local cdir = mktmp()
+	sh("mkdir -p " .. cdir .. "/sessions")
+	local me = tonumber(sh("echo $PPID"):match("%d+"))
+	write(cdir .. "/sessions/" .. me .. ".json", json.encode({ pid = me, sessionId = "S-LIVE", status = "busy", kind = "interactive", cwd = "/x" }))
+	write(cdir .. "/sessions/99998.json", json.encode({ pid = 99998, sessionId = "S-DEAD", status = "idle" }))
+	write(cdir .. "/sessions/" .. me .. ".abcdef.key", "SECRET")
+	local opened = {}
+	local feed_jobs = jobs_mod.new({ spawn = fake_spawn(5) })
+	local feed = livefeed.new({ jobs = feed_jobs, claude_dir = cdir, read_file = function(p)
+		opened[#opened + 1] = p
+		return sys.read_file(p)
+	end })
+	local res1
+	feed:cycle(function(m) res1 = m end)
+	ok("livefeed: a second cycle does not start while one runs", feed:cycle(function() end) == false)
+	run_all(feed_jobs)
+	ok("livefeed: live session found, dead pid dropped by the ps guard", res1 and res1["S-LIVE"] and res1["S-LIVE"].state == "busy" and res1["S-DEAD"] == nil)
+	local key_opened = false
+	for _, p in ipairs(opened) do
+		key_opened = key_opened or p:find("%.key") ~= nil
+	end
+	ok("livefeed: *.key files are never opened", not key_opened and #opened == 2)
+	local res2
+	feed:cycle(function(m) res2 = m end)
+	run_all(feed_jobs)
+	ok("livefeed: unchanged files are not read again", res2 and res2["S-LIVE"] and #opened == 2)
+	os.execute("sleep 1")
+	write(cdir .. "/sessions/" .. me .. ".json", json.encode({ pid = me, sessionId = "S-LIVE", status = "idle" }))
+	local res3
+	feed:cycle(function(m) res3 = m end)
+	run_all(feed_jobs)
+	ok("livefeed: a changed file is read again", res3 and res3["S-LIVE"].state == "idle" and #opened == 3)
+	ok("live: parse_ps and build (pid reuse guard)", (function()
+		local started = live.parse_ps(" 12 Mon Feb  2 10:00:00 2026\n 13 Mon Feb  2 11:00:00 2026\n")
+		local out = live.build({ { pid = 12, sessionId = "a", procStart = "Mon Feb  2 10:00:00 2026" }, { pid = 13, sessionId = "b", procStart = "Mon Feb  2 09:00:00 2026" }, { pid = 14, sessionId = "c" } }, started)
+		return out.a and not out.b and not out.c
+	end)())
+
+	-- async scan gives the same index as the blocking one
+	for _, case in ipairs({ "linear", "fork", "multi", "chain", "edit", "fanout", "truncated" }) do
+		local cd = root .. "/tests/fixtures/" .. case
+		local sync = index.new({ claude_dir = cd })
+		sync:scan()
+		local aj = jobs_mod.new({ spawn = fake_spawn(17), limits = { jq = 2 } })
+		local async_idx = index.new({ claude_dir = cd })
+		local finished, changes = false, 0
+		async_idx:scan_async(aj, { parallel = 2, on_change = function() changes = changes + 1 end }, function() finished = true end)
+		local done = run_all(aj, 5000) and finished
+		ok("async scan == blocking scan: " .. case, done and stable(async_idx) == stable(sync) and changes > 0)
+	end
+	do
+		-- subagent metas are read through the work queue, a few per unit
+		local cd = root .. "/tests/fixtures/subagents"
+		local sync = index.new({ claude_dir = cd })
+		sync:scan()
+		local aj = jobs_mod.new({ spawn = fake_spawn(17), limits = { jq = 2 } })
+		local q = sched.queue()
+		local ai = index.new({ claude_dir = cd })
+		local fin = false
+		ai:scan_async(aj, { queue = q }, function() fin = true end)
+		for _ = 1, 5000 do
+			aj:tick(8)
+			aj:drain(function() return true end)
+			q:run(function() return true end)
+			if fin then break end
+		end
+		local na = 0
+		for _ in pairs(ai.agents) do na = na + 1 end
+		ok("async scan: subagent metas via the work queue == blocking scan", fin and na > 0 and stable(ai) == stable(sync))
+	end
+	do
+		-- growth, a line cut in half, a failing jq, a filter
+		local tmp = mktmp()
+		sh("mkdir -p " .. tmp .. "/projects/-p && cp " .. root .. "/tests/fixtures/linear/projects/*/*.jsonl " .. tmp .. "/projects/-p/")
+		local aj = jobs_mod.new({ spawn = fake_spawn(23), limits = { jq = 2 } })
+		local ai = index.new({ claude_dir = tmp })
+		local function scan_a(opts)
+			local fin
+			ai:scan_async(aj, opts or {}, function(ch, ok2) fin = { ch, ok2 } end)
+			run_all(aj, 5000)
+			return fin
+		end
+		local first = scan_a({ filter = function() return false end })
+		ok("async scan: a filter that accepts nothing reads nothing", first and first[2] == true and next(ai.files) == nil)
+		scan_a()
+		local file = sh("ls " .. tmp .. "/projects/-p/*.jsonl"):match("[^\n]+")
+		local before = ai:dump().files[file].offset
+		append(file, '{"type":"user","uuid":"u-new","timestamp":"2026-03-01T00:00:00.000Z","message":{"role":"user","content":"x"}')
+		scan_a()
+		ok("async scan: a half-written last line is not consumed", ai:dump().files[file].offset == before)
+		append(file, "}\n")
+		local g0 = ai.files[file].s.n
+		scan_a()
+		ok("async scan: the finished line is read once the file grows", ai.files[file].s.n == g0 + 1 and ai.files[file].offset > before)
+		local fresh = index.new({ claude_dir = tmp })
+		fresh:scan()
+		ok("async scan: incremental == fresh blocking scan", stable(ai) == stable(fresh))
+		-- a failing job leaves the entry as it was and is not retried at the same size
+		local bad_jobs = jobs_mod.new({ spawn = function(argv, o)
+			local h = fake_spawn(10)(argv[1] == "/bin/sh" and { "sh", "-c", "exit 1" } or argv, o)
+			return h
+		end, limits = { jq = 2 } })
+		local snap = ai:dump().files[file].offset
+		append(file, '{"type":"user","uuid":"u-new2","timestamp":"2026-03-02T00:00:00.000Z","message":{"role":"user","content":"y"}}\n')
+		local fin
+		ai:scan_async(bad_jobs, {}, function(ch, ok2) fin = ok2 end)
+		run_all(bad_jobs, 5000)
+		ok("async scan: a failed read keeps the old entry (offset unmoved)", ai:dump().files[file].offset == snap and ai.failed[file] ~= nil)
+		scan_a()
+		ok("async scan: a read that failed is not retried while the file keeps its size", ai:dump().files[file].offset == snap and ai.failed[file] ~= nil)
+		append(file, '{"type":"user","uuid":"u-new3","timestamp":"2026-03-03T00:00:00.000Z","message":{"role":"user","content":"z"}}\n')
+		scan_a()
+		local fresh2 = index.new({ claude_dir = tmp })
+		fresh2:scan()
+		ok("async scan: once the file grows it is read again and matches a fresh scan", ai.files[file].offset > snap and ai.failed[file] == nil and stable(ai) == stable(fresh2))
+	end
+
+	-- repo resolution through jobs, coalesced
+	local rj = jobs_mod.new({ spawn = fake_spawn(5), limits = { git = 2 } })
+	local rr = repo.new()
+	local k1, k2, k3
+	local n0 = #spawned
+	rr:resolve_async(rj, "/nonexistent/dir", {}, function(k) k1 = k end)
+	rr:resolve_async(rj, "/nonexistent/dir", {}, function(k) k2 = k end)
+	rr:resolve_async(rj, root, {}, function(k) k3 = k end)
+	ok("repo.resolve_async: one command per cwd, resolving() counts", #(function() rj:tick(8) return spawned end)() - n0 == 2 and rr:resolving() == 2)
+	run_all(rj)
+	ok("repo.resolve_async: answers match key() and every callback runs", k1 == "cwd:/nonexistent/dir" and k2 == k1 and k3 == rr:key(root) and rr:resolving() == 0)
+	local hit
+	rr:resolve_async(rj, "/nonexistent/dir", {}, function(k) hit = k end)
+	ok("repo.resolve_async: a memoised cwd answers at once", hit == k1)
+
+	-- the rows are rebuilt only when marked
+	local P = { rows = {}, live = {}, folds = {}, filter = "", tree = nil, rows_dirty = true }
+	ok("tui.ensure_rows: rebuilds once when dirty, not again until marked", tui.ensure_rows(P, 0, 0) == true and tui.ensure_rows(P, 0, 0) == false and (function() P.rows_dirty = true return tui.ensure_rows(P, 0, 0) end)())
+	local P2 = { rows = {}, sel = 1, folds = {}, filter = "", filtering = false }
+	tui.common_key(P2, "j")
+	local moved_clean = not P2.rows_dirty
+	tui.common_key(P2, "/")
+	ok("tui.common_key: moving keeps the rows, folding/filter marks them stale", moved_clean and P2.rows_dirty == true)
 end
 
 print(string.format("\n%d passed, %d failed", passed, failed))

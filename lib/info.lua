@@ -94,9 +94,13 @@ local help = {
 	{ "q", "hide sidebar" },
 }
 
-function M.help_lines(width)
+M.help = help
+M.rule = rule
+
+--- entries: { { key, text } ... } (default: the sidebar's list).
+function M.help_lines(width, entries)
 	local out = { rule("keys", width) }
-	for _, h in ipairs(help) do
+	for _, h in ipairs(entries or help) do
 		out[#out + 1] = render.clip(string.format("%-8s %s", h[1], h[2]), width)
 	end
 	return out

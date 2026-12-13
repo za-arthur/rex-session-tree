@@ -1,8 +1,12 @@
 # rex-session-tree
 
 A [Rex](https://www.superlogical.com/rex) extension that shows Claude Code
-conversations as a tree in a docked sidebar, one per tab, scoped to the repo of
-the tab's focused pane, and switches between them.
+conversations as a tree, scoped to the repo of a pane, and switches between
+them. Two modes share the same tree, keys and switching logic:
+
+- **Sidebar**: a docked panel per tab, fed by a background watcher.
+- **Dashboard**: a centred floating layer over the current tab that does
+  everything itself. **It needs no watcher.**
 
 Tree: repo, then the git branch of each session's latest message, then
 sessions by last activity, with forks nested under the session they forked
@@ -22,12 +26,78 @@ Add to `~/.config/rex/init.lua`:
 dofile(os.getenv("HOME") .. "/.config/rex/extensions/rex-session-tree/init.lua")
 ```
 
-Then `rex config reload`. This registers the action `rex_session_tree_toggle`
-("Toggle Session Tree Sidebar") bound to `cmd+shift+e` (set the global
-`REX_SESSION_TREE_KEY` before the `dofile` to use another key) and starts the
-watcher, one per server.
+Then `rex config reload`. This registers:
 
-## Keys (in the sidebar)
+| Action | Key | Mode |
+| --- | --- | --- |
+| `rex_session_tree_toggle` ("Toggle Session Tree Sidebar") | `cmd+shift+e` | sidebar; starts the watcher, one per server |
+| `rex_session_tree_dashboard` ("Session Tree Dashboard (float)") | `cmd+shift+j` | floating dashboard |
+
+Set the globals `REX_SESSION_TREE_KEY` / `REX_SESSION_TREE_DASHBOARD_KEY` before
+the `dofile` to use other keys. Set `REX_SESSION_TREE_WATCHER = false` to skip
+the watcher and the sidebar (dashboard only).
+
+## Dashboard (float, no watcher)
+
+The action opens a floating layer of about 100x30 cells (clamped to the
+window), centred over the tab, for the repo of the pane that was focused (if
+that is the sidebar or a dashboard, the tab's first work pane). Run again in
+the same tab it closes the float. Selecting a session acts and closes the
+float; a refusal or error keeps it open and shows the message.
+
+How it works without a watcher: `dashboard.lua` (started by `rex do` in the
+float) resolves the origin pane's folder to its repo, scans the transcripts
+itself and shows the tree at once with a "scanning..." note. The repo's project
+folders are read first (the folder name is a lossy slug of the path, so cached
+folders of sessions with a cwd in the repo count too), then everything else, so
+fork parents in other repos resolve. The cache (`index-cache.json`,
+`repos.json`) is shared with the watcher in the state dir and written
+atomically (temp file and rename; a concurrent writer is fine, the last one
+wins, both are regenerable). A warm cache gives the full tree in well under a
+second. Nothing runs after the float closes (the commands it started are
+killed on close, and Rex stops them if the float is closed from outside).
+
+Responsiveness: the dashboard never waits for an external command. Rex only
+delivers `rex.exec.start` output, timers and events while the script is not
+inside `rex.sleep`/`rex.wait`/`rex.exec` (verified), so it is driven by one
+`rex.every(0.02)` timer instead of a sleep loop. Each turn reads the keys and
+draws, then spends about 6 ms on background work. jq (transcript scan), git
+(repo of a cwd, branch), `find`/`stat` (listing) and `ps` (pid guard) run
+through `lib/jobs.lua` (`rex.exec.start`, at most 2 jq/git and 1 of each other
+kind at a time, output split into lines by `lib/linebuf.lua` and folded a few
+lines per turn). A file's new lines are folded into a private copy of its
+summary and swapped in when jq finished OK, so the cache offsets stay exact.
+Every 2 s: one `find`+`stat` of the transcripts (only grown files are read), one
+of `~/.claude/sessions` (only changed files are read) plus one `ps`, and the
+branch. The live map of panes is event driven (`lib/livemap.lua`):
+all panes are read once at start (`session.attach`, `session.view`, `process`),
+then `terminal.process_changed`, `block_closed`, `session_created` and
+`session_view_changed` update it; a 10 s check attaches to sessions it missed.
+The tree is rebuilt only when the index or the repo answers changed
+(generation counters, `lib/sched.lua`), the rows only when the tree, the live
+map, a fold, the filter or the clock changed (not for j/k), and the cache is
+saved every 30 s (not while keys arrive) and at close.
+
+Debugging: start it with `debug=1` (and `state=<dir>` for a private state dir
+to measure a cold cache) to get `<state dir>/dashboard-debug.log`: per phase
+timings, `K` key-to-paint, `G` gaps between turns (what a key waits for). No
+transcript contents are logged.
+
+Enter uses the same switch logic and guards as the sidebar (focus the live
+pane, resume in place in an idle Claude pane, refuse a session live outside
+Rex, else a split), with the origin pane as the "last work block". After
+success the float closes and focus is put on the target pane.
+
+Layout at 70 columns or more: the tree on the left (about 60%), an info column
+for the selected row on the right (`p` hides it), a header with repo, branch
+and session count, a footer with key hints. Narrower floats use one column
+(`p` shows the info box below the tree).
+
+Keys are those of the sidebar, except: `Enter`, `o` and `f` close the float
+after they succeed, `q` always closes it, `Esc` clears an active filter and
+otherwise closes, `p` toggles the info column, and `r` rescans in-process.
+
+## Keys (sidebar; the dashboard is the same, see above)
 
 | Key | Action |
 | --- | --- |
@@ -96,4 +166,6 @@ State files live in `~/.config/rex/state/rex-session-tree/`.
 The CLI hides prompt snippets of `↺` rows unless `snippets=1`, and shows times
 in UTC (the sidebar uses the local zone).
 
-Not in this version: mouse, auto-show, persisted folds.
+Not in this version: mouse, auto-show, persisted folds. Layout decisions
+and the dashboard frame are pure (`lib/dash.lua`) and covered by `tests/run.lua`;
+the terminal plumbing shared by both UIs is `lib/tui.lua`.

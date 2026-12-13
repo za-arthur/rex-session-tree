@@ -163,43 +163,57 @@ function M:load(data)
 	return true
 end
 
---- Lists transcripts: path -> { size, mtime }. One find+stat call.
-function M:list()
-	local r = self.exec({
+local function files_argv(self)
+	return {
 		"find",
 		self.claude_dir .. "/projects",
 		"-mindepth", "2", "-maxdepth", "2",
 		"-name", "*.jsonl",
 		"-not", "-name", "*.orphaned-*",
 		"-exec", "stat", "-f", "%z %m %N", "{}", "+",
-	}, { timeout = 30 })
-	local out = {}
-	if not r then
-		return out
-	end
-	for size, mtime, path in r.stdout:gmatch("(%d+) (%d+) ([^\n]+)") do
-		out[path] = { size = tonumber(size), mtime = tonumber(mtime) }
-	end
-	return out
+	}
 end
 
---- Lists subagent meta files: path -> { size, mtime }.
-function M:list_agents()
-	local r = self.exec({
+local function agents_argv(self)
+	return {
 		"find",
 		self.claude_dir .. "/projects",
 		"-mindepth", "4", "-maxdepth", "4",
 		"-path", "*/subagents/agent-*.meta.json",
 		"-exec", "stat", "-f", "%z %m %N", "{}", "+",
-	}, { timeout = 30 })
-	local out = {}
-	if not r then
-		return out
+	}
+end
+
+--- One line of `stat -f "%z %m %N"` -> path, { size, mtime } (nil for others).
+local function parse_stat_line(line)
+	local size, mtime, path = line:match("^(%d+) (%d+) (.+)$")
+	if size then
+		return path, { size = tonumber(size), mtime = tonumber(mtime) }
 	end
-	for size, mtime, path in r.stdout:gmatch("(%d+) (%d+) ([^\n]+)") do
-		out[path] = { size = tonumber(size), mtime = tonumber(mtime) }
+end
+M._parse_stat_line = parse_stat_line
+
+local function parse_listing(text)
+	local out = {}
+	for line in text:gmatch("[^\n]+") do
+		local path, st = parse_stat_line(line)
+		if path then
+			out[path] = st
+		end
 	end
 	return out
+end
+
+--- Lists transcripts: path -> { size, mtime }. One find+stat call.
+function M:list()
+	local r = self.exec(files_argv(self), { timeout = 30 })
+	return r and parse_listing(r.stdout) or {}
+end
+
+--- Lists subagent meta files: path -> { size, mtime }.
+function M:list_agents()
+	local r = self.exec(agents_argv(self), { timeout = 30 })
+	return r and parse_listing(r.stdout) or {}
 end
 
 local function read_agent(self, path)
@@ -225,8 +239,9 @@ local function read_agent(self, path)
 end
 
 --- Incremental: only metas that are new or changed are read.
-local function scan_agents(self)
-	local listed = self:list_agents()
+--- Forgets vanished metas; returns whether that changed anything, and the
+--- list of { path, st } whose meta is new or changed.
+local function plan_agents(self, listed)
 	local changed = false
 	for path in pairs(self.agents) do
 		if not listed[path] then
@@ -234,17 +249,37 @@ local function scan_agents(self)
 			changed = true
 		end
 	end
+	local todo = {}
 	for path, st in pairs(listed) do
 		local e = self.agents[path]
 		if not e or e.size ~= st.size or e.mtime ~= st.mtime then
-			local sid, a = read_agent(self, path)
-			if sid then
-				self.agents[path] = { size = st.size, mtime = st.mtime, sid = sid, a = a }
-				changed = true
-			end
+			todo[#todo + 1] = { path = path, st = st }
+		end
+	end
+	return changed, todo
+end
+
+local function read_agent_into(self, w)
+	local sid, a = read_agent(self, w.path)
+	if sid then
+		self.agents[w.path] = { size = w.st.size, mtime = w.st.mtime, sid = sid, a = a }
+		return true
+	end
+	return false
+end
+
+local function apply_agents(self, listed)
+	local changed, todo = plan_agents(self, listed)
+	for _, w in ipairs(todo) do
+		if read_agent_into(self, w) then
+			changed = true
 		end
 	end
 	return changed
+end
+
+local function scan_agents(self)
+	return apply_agents(self, self:list_agents())
 end
 
 local SCRIPT = 'tail -c +"$2" -- "$1" | head -c "$3" | jq -R -c -f "$4"'
@@ -295,8 +330,12 @@ end
 
 --- Reads whatever changed. budget (bytes) limits the work of one call; the
 --- rest is picked up by the next call. Returns true when anything changed.
-function M:scan(budget)
-	local listed = self:list()
+--- opts.filter(path) -> bool limits the files read to those it accepts (the
+--- dashboard reads a repo's project folders first).
+--- Compares a listing with what is indexed: forgets vanished files, notes
+--- mtime-only changes, and returns the files to read (newest first), plus
+--- whether the index changed. opts.filter(path) limits the files read.
+local function plan(self, listed, opts)
 	local changed = false
 	for path in pairs(self.files) do
 		if not listed[path] then
@@ -314,12 +353,27 @@ function M:scan(budget)
 			changed = true
 		end
 	end
+	if opts and opts.filter then
+		local kept = {}
+		for _, w in ipairs(work) do
+			if opts.filter(w.path) then
+				kept[#kept + 1] = w
+			end
+		end
+		work = kept
+	end
 	table.sort(work, function(a, b)
 		if a.st.mtime ~= b.st.mtime then
 			return a.st.mtime > b.st.mtime
 		end
 		return a.path < b.path
 	end)
+	return work, changed
+end
+
+function M:scan(budget, opts)
+	local listed = self:list()
+	local work, changed = plan(self, listed, opts)
 	local spent = 0
 	for _, w in ipairs(work) do
 		if budget and spent >= budget then
@@ -352,6 +406,235 @@ function M:scan(budget)
 		changed = true
 	end
 	return changed
+end
+
+-- Asynchronous scan ---------------------------------------------------------------
+-- Same result as scan(), but every external command runs through a lib/jobs.lua
+-- scheduler, so nothing blocks. A file is folded into a private copy of its
+-- summary and swapped in when its job finished OK: partial results are never
+-- visible and a failed or killed job leaves the entry as it was (the offset
+-- only moves on success).
+
+local function copy_summary(s)
+	local c = {}
+	for k, v in pairs(s) do
+		c[k] = v
+	end
+	c.cwds = {}
+	for k, v in pairs(s.cwds) do
+		c.cwds[k] = v
+	end
+	c.kids = {}
+	for k, list in pairs(s.kids) do
+		local l = {}
+		for i, x in ipairs(list) do
+			l[i] = x
+		end
+		c.kids[k] = l
+	end
+	return c
+end
+
+local function jq_argv(path, from, to)
+	return { "/bin/sh", "-c", SCRIPT, "sh", path, tostring(from + 1), tostring(to - from), PROJECT_JQ }
+end
+
+--- Reads the uuid -> parentUuid graph of [0, to) through jobs; cb(par|nil).
+local function rebuild_graph_async(jobs, path, to, cb)
+	local par = {}
+	jobs:submit({
+		kind = "jq",
+		argv = jq_argv(path, 0, to),
+		timeout = 120,
+		on_line = function(line)
+			local rec = json.decode(line)
+			if type(rec) == "table" and message_types[rec.type] and not rec.isSidechain and nonempty(rec.uuid) then
+				par[rec.uuid] = nonempty(rec.parentUuid) or ""
+			end
+		end,
+		on_done = function(res)
+			cb(res.ok and par or nil)
+		end,
+	})
+end
+
+--- Reads one changed file; cb(changed).
+local function read_one_async(self, jobs, w, cb)
+	local path, st = w.path, w.st
+	local old = self.files[path]
+	if old and st.size < old.offset then
+		old = nil -- the file shrank: start over
+	end
+	local ne
+	if old then
+		ne = { offset = old.offset, size = old.size, mtime = old.mtime, s = copy_summary(old.s), par = old.par }
+	else
+		ne = { offset = 0, s = new_summary(path:match("([^/]+)%.jsonl$"), path) }
+	end
+	local stop = complete_end(path, ne.offset, st.size)
+	if not stop or stop <= ne.offset then
+		ne.size, ne.mtime = st.size, st.mtime
+		if old then
+			old.size, old.mtime = st.size, st.mtime
+		else
+			self.files[path] = ne
+		end
+		return cb(true)
+	end
+	local from = ne.offset
+	local tmp = (ne.par == nil and from == 0) and {} or nil
+	local par = ne.par or tmp
+	local function commit()
+		ne.size, ne.mtime = st.size, st.mtime
+		self.files[path] = ne
+		cb(true)
+	end
+	jobs:submit({
+		kind = "jq",
+		argv = jq_argv(path, from, stop),
+		timeout = 120,
+		on_line = function(line)
+			local rec = json.decode(line)
+			if type(rec) == "table" then
+				fold(ne.s, rec, par)
+			end
+		end,
+		on_done = function(res)
+			if not res.ok then
+				self.failed[path] = st.size
+				return cb(false)
+			end
+			ne.offset = stop
+			if not has_candidates(ne.s) then
+				ne.par = nil
+				return commit()
+			elseif ne.par then
+				return commit()
+			elseif from == 0 then
+				ne.par = tmp
+				return commit()
+			end
+			rebuild_graph_async(jobs, path, stop, function(g)
+				if not g then
+					self.failed[path] = st.size
+					return cb(false)
+				end
+				ne.par = g
+				commit()
+			end)
+		end,
+	})
+end
+
+--- Collects the lines of a find+stat command through jobs; cb(listed|nil).
+local function list_async(jobs, argv, cb)
+	local out = {}
+	jobs:submit({
+		kind = "find",
+		argv = argv,
+		timeout = 30,
+		on_line = function(line)
+			local path, st = parse_stat_line(line)
+			if path then
+				out[path] = st
+			end
+		end,
+		on_done = function(res)
+			cb(res.ok and out or nil)
+		end,
+	})
+end
+
+local AGENTS_PER_UNIT = 8
+
+--- Non-blocking scan(). jobs: a lib/jobs.lua scheduler. opts: filter(path),
+--- parallel (files read at once, default 2), queue (units of small work go there), on_change() after every file or
+--- agent change. done(changed, ok) runs when it is over (ok = false when the
+--- listing failed or was cancelled).
+function M:scan_async(jobs, opts, done)
+	opts = opts or {}
+	self.failed = self.failed or {}
+	local parallel = opts.parallel or 2
+	local changed = false
+	local function note(ch)
+		if ch then
+			changed = true
+			if opts.on_change then
+				opts.on_change()
+			end
+		end
+	end
+	local function agents_phase()
+		list_async(jobs, agents_argv(self), function(listed)
+			if not listed then
+				return done(changed, false)
+			end
+			local ch, todo = plan_agents(self, listed)
+			note(ch)
+			-- The small meta files are read AGENTS_PER_UNIT at a time, as units of
+			-- opts.queue (a lib/sched.lua queue) when given, so no turn is long.
+			local pos = 1
+			local function unit()
+				local any = false
+				for _ = 1, AGENTS_PER_UNIT do
+					local w = todo[pos]
+					if not w then
+						break
+					end
+					pos = pos + 1
+					any = read_agent_into(self, w) or any
+				end
+				note(any)
+				if pos <= #todo then
+					if opts.queue then
+						opts.queue:push(unit)
+					else
+						unit()
+					end
+				else
+					done(changed, true)
+				end
+			end
+			unit()
+		end)
+	end
+	list_async(jobs, files_argv(self), function(listed)
+		if not listed then
+			return done(false, false)
+		end
+		local work, ch = plan(self, listed, opts)
+		note(ch)
+		for path, size in pairs(self.failed) do
+			if not listed[path] or listed[path].size ~= size then
+				self.failed[path] = nil
+			end
+		end
+		local kept = {}
+		for _, w in ipairs(work) do
+			if self.failed[w.path] ~= w.st.size then
+				kept[#kept + 1] = w
+			end
+		end
+		work = kept
+		local i, inflight, finished = 1, 0, false
+		local function launch()
+			while inflight < parallel and i <= #work do
+				local w = work[i]
+				i = i + 1
+				inflight = inflight + 1
+				read_one_async(self, jobs, w, function(c)
+					inflight = inflight - 1
+					note(c)
+					launch()
+				end)
+			end
+			if inflight == 0 and i > #work and not finished then
+				finished = true
+				agents_phase()
+			end
+		end
+		launch()
+	end)
 end
 
 local function last_cwd(s)

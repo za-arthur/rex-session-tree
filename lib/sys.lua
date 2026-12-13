@@ -53,8 +53,15 @@ function M.read_file(path)
 end
 
 --- Written to a temp file and renamed, so readers never see half a file.
+-- The temp name must differ between processes (the watcher and a dashboard may
+-- write the same cache file at the same time): the address of a fresh table
+-- varies per process, and a counter per write.
+local token = tostring({}):match("0x(%x+)") or tostring(math.random(1, 1e9))
+local counter = 0
+
 function M.write_atomic(path, text)
-	local tmp = path .. ".tmp" .. tostring(os.time()) .. tostring(math.random(1, 1e6))
+	counter = counter + 1
+	local tmp = path .. ".tmp" .. tostring(os.time()) .. "-" .. token .. "-" .. counter
 	local f = io.open(tmp, "wb")
 	if not f then
 		return false

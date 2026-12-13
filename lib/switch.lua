@@ -211,8 +211,9 @@ end
 
 --- ctx: { session_id (Rex session of the panel), window_id, anchor (last work
 --- block) }. target: summary { id, last_cwd }. live: the whole live map.
---- opts.split = true always opens a split. Returns a status message and
---- whether it is an error.
+--- opts.split = true always opens a split. Returns a status message, whether
+--- it is an error, and (when something was opened or focused) the target
+--- block and its Rex session id.
 function M.activate(ctx, target, live, opts)
 	opts = opts or {}
 	live = live or {}
@@ -222,7 +223,7 @@ function M.activate(ctx, target, live, opts)
 		if err ~= nil then
 			return "cannot focus pane: " .. tostring(err), true
 		end
-		return "focused live session", false
+		return "focused live session", false, l.block_id, l.rex_session_id or ctx.session_id
 	elseif l then
 		return "live outside Rex (pid " .. tostring(l.pid) .. ") - read-only", true
 	end
@@ -250,7 +251,7 @@ function M.activate(ctx, target, live, opts)
 					if is_err then
 						return msg, true
 					end
-					return why2 .. " -> opened split", false, block
+					return why2 .. " -> opened split", false, block, ctx.session_id
 				end
 				err = write(rs, plan.block, "/resume " .. target.id .. "\r")
 				if err ~= nil then
@@ -262,10 +263,10 @@ function M.activate(ctx, target, live, opts)
 					rex.sleep(0.2)
 					local now = (opts.read_live or live_mod.read)({})
 					if now[target.id] then
-						return "resumed in pane", false
+						return "resumed in pane", false, plan.block, rs
 					end
 				end
-				return "sent /resume to pane (unconfirmed)", false
+				return "sent /resume to pane (unconfirmed)", false, plan.block, rs
 			end
 			note = why .. " -> "
 		else
@@ -274,9 +275,9 @@ function M.activate(ctx, target, live, opts)
 	end
 	local msg, is_err, block = open_split(ctx, target)
 	if is_err or note == "" then
-		return msg, is_err, block
+		return msg, is_err, block, ctx.session_id
 	end
-	return note .. "opened split", false, block
+	return note .. "opened split", false, block, ctx.session_id
 end
 
 return M

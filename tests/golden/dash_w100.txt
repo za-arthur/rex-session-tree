@@ -1,0 +1,14 @@
+repoA · main · 2 sessions · scanning...
+▾ fix/x                                                     │ ─ info ──────────────────────────────
+    ↪ (1?) Broken chain                                 64d │ id     44444444
+▾ main                                                      │ title  Broken chain
+ ▾  ↪ (3) Migration part three                          65d │ cwd    /fx/repoA
+   ▾  ↪ earlier (2)                                         │ branch fix/x
+        Migration part two                              66d │ start  2026-01-04 10:00
+        Migration part one                              67d │ end    2026-01-04 10:05
+                                                            │ msgs   2
+                                                            │ live   busy
+                                                            │ first> Orphan continuation
+                                                            │ last>  -
+                                                            │ 
+j/k move  Enter open  o split  f fork  h/l fold  p info  / find  ? help  q/Esc close

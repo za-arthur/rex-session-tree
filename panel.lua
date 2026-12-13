@@ -18,8 +18,8 @@ local switch = dofile(dir .. "lib/switch.lua")
 local repo_mod = dofile(dir .. "lib/repo.lua")
 local nav = dofile(dir .. "lib/nav.lua")
 local info = dofile(dir .. "lib/info.lua")
+local tui = dofile(dir .. "lib/tui.lua")
 
-local terminal = "com.superlogical.terminal"
 local window_id = rex.args.window
 local session_id = rex.args.session or rex.session_id
 local block_id = rex.block_id
@@ -50,22 +50,11 @@ local P = {
 	dirty = true,
 }
 
-local function utc_offset_min()
-	local z = os.date("%z")
-	local sign, h, m = tostring(z):match("^([+-])(%d%d)(%d%d)$")
-	if not sign then
-		return 0
-	end
-	return (sign == "-" and -1 or 1) * (tonumber(h) * 60 + tonumber(m))
-end
-local UTC_OFFSET = utc_offset_min()
+local UTC_OFFSET = tui.utc_offset_min()
 
 local sgr = { reset = "\27[0m", bold = "\27[1m", dim = "\27[2m", red = "\27[31m", cyan = "\27[36m" }
 
-local function exec(argv)
-	local ok, r = pcall(rex.exec, argv, { timeout = 5 })
-	return ok and r or nil
-end
+local exec = tui.exec
 
 local function now()
 	return os.time()
@@ -116,30 +105,7 @@ local function poll()
 end
 
 local function rebuild_rows()
-	local live = {}
-	for id, l in pairs(P.live) do
-		live[id] = { state = l.state }
-	end
-	P.rows = P.tree and render.rows(P.tree, { folds = P.folds, live = live, now = now(), filter = P.filter, utc_offset = UTC_OFFSET }) or {}
-	-- keep the selection on the same row; otherwise the first session
-	local found
-	for i, r in ipairs(P.rows) do
-		if r.kind ~= "ghost" and r.key and r.key == P.selected_key then
-			found = i
-			break
-		end
-	end
-	if not found then
-		for i, r in ipairs(P.rows) do
-			if r.kind == "session" then
-				found = i
-				break
-			end
-		end
-	end
-	P.sel = found or 1
-	local r = P.rows[P.sel]
-	P.selected_key = r and r.key or nil
+	tui.rebuild_rows(P, now(), UTC_OFFSET)
 end
 
 -- Drawing -----------------------------------------------------------------------
@@ -211,23 +177,10 @@ local function draw()
 end
 
 local function sync_size()
-	local ok, size = pcall(rex.block.call, terminal, "size", { session_id = session_id, block_id = block_id })
-	if ok and size and size.columns and (size.columns ~= P.cols or size.rows ~= P.rows_h) then
-		P.cols, P.rows_h = size.columns, size.rows
-		io.write("\27[2J")
-		P.dirty = true
-	end
+	tui.sync_size(P, session_id, block_id)
 end
 
 -- Actions ------------------------------------------------------------------------
-local function select_row(i)
-	if i ~= P.sel and P.rows[i] then
-		P.sel = i
-		P.selected_key = P.rows[i].key
-		P.dirty = true
-	end
-end
-
 local function toggle_fold()
 	if nav.toggle(P.rows, P.sel, P.folds) then
 		P.dirty = true
@@ -297,97 +250,28 @@ local function fork_selected()
 end
 
 local function quit()
-	io.write("\27[?25h\27[?1049l")
-	exec({ "/bin/sh", "-c", "stty sane </dev/tty" })
+	tui.leave()
 	rex.call("block.close", { session_id = session_id, block_id = block_id })
 	rex.sleep(0.5)
 	rex.stop(0)
 end
 
-local function read_byte()
-	for _ = 1, 5 do
-		local c = io.read(1)
-		if c then
-			return c
-		end
-		rex.sleep(0.002)
-	end
-end
-
-local function escape()
-	local intro = read_byte()
-	if intro == nil then
-		return "esc" -- a bare Esc
-	end
-	if intro ~= "[" and intro ~= "O" then
-		return nil
-	end
-	local body = ""
-	while #body < 16 do
-		local c = read_byte()
-		if not c then
-			return nil
-		end
-		body = body .. c
-		if c:match("[@-~]") then
-			break
-		end
-	end
-	return ({ A = "up", B = "down", C = "right", D = "left" })[body]
-end
-
 local function key(k)
-	if k == "\27" then
-		k = escape()
-	end
-	if not k then
-		return
-	end
-	if P.filtering then
-		-- incremental: every key edits the text; the tree follows at once
-		if k == "esc" then
-			P.filter, P.filtering = "", false
-		elseif k == "\r" or k == "\n" then
-			P.filtering = false
-		elseif k == "up" or k == "down" then
-			select_row(nav.move(P.rows, P.sel, k == "down" and 1 or -1))
-		elseif #k == 1 or k:byte(1) >= 194 then
-			P.filter = nav.edit(P.filter, k)
-		end
+	if tui.common_key(P, k) then
 		return
 	end
 	if k == "esc" then
-		if P.filter ~= "" then
-			P.filter = ""
-		else
-			P.show_info, P.show_help = false, false
-		end
-	elseif k == "j" or k == "down" then
-		select_row(nav.move(P.rows, P.sel, 1))
-	elseif k == "k" or k == "up" then
-		select_row(nav.move(P.rows, P.sel, -1))
-	elseif k == "g" then
-		select_row(nav.top(P.rows))
-	elseif k == "G" then
-		select_row(nav.bottom(P.rows))
+		P.show_info, P.show_help = false, false
 	elseif k == "\r" or k == "\n" then
 		open_selected()
 	elseif k == "o" then
 		open_selected(true)
 	elseif k == "f" then
 		fork_selected()
-	elseif k == "h" or k == "left" then
-		select_row(nav.fold(P.rows, P.sel, P.folds))
-	elseif k == "l" or k == "right" then
-		nav.unfold(P.rows, P.sel, P.folds)
-	elseif k == " " then
-		toggle_fold()
 	elseif k == "p" then
 		P.show_info, P.show_help = not P.show_info, false
 	elseif k == "?" then
 		P.show_help, P.show_info = not P.show_help, false
-	elseif k == "/" then
-		P.filtering = true
 	elseif k == "r" then
 		toggle.request_rescan()
 		set_status("rescanning...", false)
@@ -397,46 +281,32 @@ local function key(k)
 end
 
 -- Main loop -----------------------------------------------------------------------
-exec({ "/bin/sh", "-c", "stty -icanon -echo min 0 time 0 </dev/tty" })
-io.write("\27[?1049h\27[?25l\27[2J")
+tui.enter()
 sync_size()
 -- os.clock counts CPU time and sleeping uses none, so timing is by iterations:
 -- each idle one sleeps 30 ms (poll about every 250 ms, resize check every second).
-local iter = 0
-local ok, err = pcall(function()
-	while true do
-		iter = iter + 1
-		if iter % 8 == 1 then
-			poll()
-		end
-		if iter % 33 == 0 then
-			sync_size()
-			-- ages and the status line expire with time
-			P.dirty = true
-		end
-		local k = io.read(1)
-		if k then
-			local kok, kerr = pcall(key, k)
-			if not kok then
-				set_status(tostring(kerr), true)
-			end
-			P.dirty = true
-		end
-		if P.dirty then
-			P.dirty = false
-			local dok, derr = pcall(draw)
-			if not dok then
-				io.write("\27[H\27[2J" .. tostring(derr))
-			end
-		end
-		if not k then
-			rex.sleep(0.03)
-		end
-	end
-end)
-io.write("\27[?25h\27[?1049l")
-exec({ "/bin/sh", "-c", "stty sane </dev/tty" })
-if not ok then
+local err = tui.run({
+	P = P,
+	on_key = key,
+	draw = draw,
+	on_error = function(msg)
+		set_status(msg, true)
+	end,
+	ticks = {
+		{ every = 8, at = 1, fn = poll },
+		{
+			every = 33,
+			at = 0,
+			fn = function()
+				sync_size()
+				-- ages and the status line expire with time
+				P.dirty = true
+			end,
+		},
+	},
+})
+tui.leave()
+if err then
 	io.write("session tree panel stopped: " .. tostring(err) .. "\n")
 	rex.sleep(5)
 end
