@@ -51,6 +51,20 @@ Planned improvements and known gaps. Internals: [DEVELOPMENT.md](DEVELOPMENT.md)
 - [ ] Open the PR from a branch group or session.
 - [ ] Mark sessions whose branch is merged or deleted as stale.
 
+## Configuration
+
+- [ ] Respect `CLAUDE_CONFIG_DIR`: when it is set in Rex's environment, use it
+  as the default Claude data dir instead of `~/.claude`. Today a user who runs
+  Claude with a custom `CLAUDE_CONFIG_DIR` sees an empty dashboard.
+- [ ] Add an `init.lua` global `REX_SESSION_TREE_CLAUDE_DIR` that the action
+  passes to the dashboard as `claude_dir=`, as an explicit override. Today
+  `claude_dir=` can only be passed by starting `dashboard.lua` yourself.
+- [ ] Make the rex binary path configurable. `init.lua` hardcodes the macOS
+  Rex Server path (`~/Library/Application Support/com.superlogical.rex/…/rex`),
+  which breaks on Linux or a non-default install. Add a
+  `REX_SESSION_TREE_REX_BIN` global, and fall back to `rex` on `PATH` when the
+  default path does not exist. `tools/demo.sh` already takes `REX_BIN`.
+
 ## Project
 
 - [ ] `tests/run.lua` leaves about 6 `/tmp/rst-test.*` directories per run.
