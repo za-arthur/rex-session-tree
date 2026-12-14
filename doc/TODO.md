@@ -23,6 +23,11 @@ Planned improvements and known gaps. Internals: [DEVELOPMENT.md](DEVELOPMENT.md)
   never seen. Show the hint in the target pane, or keep the float open.
 - [ ] Sort subagents by start time (first record or file mtime) instead of by
   agent id.
+- [ ] Delete a conversation with a key (e.g. `D`, after a y/n confirmation in
+  the footer): remove its transcript `projects/<slug>/<id>.jsonl` and its
+  `<id>/` folder (subagents), and its entries in the shard, the manifest and
+  `folds.json`. Refuse a live session. Forks and `↪` chains that point to it
+  become ghost rows. Check what else Claude Code keeps per session.
 - [ ] Check `cmd+shift+j` against Rex's default keymap (`rex keymap` prints
   nothing).
 - [ ] Let the action pass `debug=1` and `state=<dir>`.
