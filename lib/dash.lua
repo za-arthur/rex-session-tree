@@ -429,43 +429,32 @@ end
 
 --- Which project folders hold the repo's sessions? The slug is lossy, so this
 --- is a guess in two parts: folders whose name starts with the slug of the
---- repo folder or of the origin cwd (also worktrees below it), and folders of
---- cached sessions that have a cwd in the repo. cached: path -> summary with
---- cwds; repo_of(cwd) -> key or nil (never slow). Returns a predicate on paths.
-function M.prefer(key, origin_cwd, cached, repo_of)
+--- repo folder or of the origin cwd (also worktrees below it), and folders
+--- the manifest lists for the repo (some session there has a cwd in it).
+--- names: folder names to consider; repos_of(name) -> array of repo keys the
+--- manifest knows for it. Returns the matching names, sorted.
+function M.repo_slugs(key, origin_cwd, names, repos_of)
 	local prefixes = {}
 	for _, p in ipairs({ M.repo_root(key), origin_cwd }) do
 		if p and p ~= "" then
 			prefixes[#prefixes + 1] = M.slug(p)
 		end
 	end
-	local dirs = {}
-	for path, s in pairs(cached or {}) do
-		for cwd in pairs(s.cwds or {}) do
-			if repo_of(cwd) == key then
-				local d = M.project_dir(path)
-				if d then
-					dirs[d] = true
-				end
-				break
-			end
-		end
-	end
-	return function(path)
-		local d = M.project_dir(path)
-		if not d then
-			return false
-		end
-		if dirs[d] then
-			return true
+	local out = {}
+	for _, name in ipairs(names) do
+		local hit = false
+		for _, k in ipairs(repos_of(name) or {}) do
+			hit = hit or k == key
 		end
 		for _, pre in ipairs(prefixes) do
-			if d:sub(1, #pre) == pre then
-				return true
-			end
+			hit = hit or name:sub(1, #pre) == pre
 		end
-		return false
+		if hit then
+			out[#out + 1] = name
+		end
 	end
+	table.sort(out)
+	return out
 end
 
 return M

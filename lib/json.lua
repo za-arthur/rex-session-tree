@@ -1,7 +1,9 @@
 -- JSON for the extension. Decoding uses rex.json inside Rex and the vendored
--- rxi/json.lua (MIT, lib/json_rxi.lua) elsewhere. Encoding is our own so key
--- order is stable (sorted), which keeps golden files and change detection
--- deterministic.
+-- rxi/json.lua (MIT, lib/json_rxi.lua) elsewhere. encode() is our own so key
+-- order is stable (sorted), which keeps golden files and CLI output
+-- deterministic. encode_fast() is rex.json.encode inside Rex (several times
+-- faster, key order unspecified) and encode() elsewhere; use it for cache
+-- files only.
 local dir = debug.getinfo(1, "S").source:match("^@?(.*/)") or "./"
 local M = {}
 
@@ -107,6 +109,21 @@ function M.encode(v)
 	local out = {}
 	enc(v, out)
 	return table.concat(out)
+end
+
+local function in_rex()
+	return rawget(_G, "rex") and type(rex.json) == "table" and type(rex.json.encode) == "function" and rawget(_G, "REX_ST_HEADLESS") == nil
+end
+
+--- Fast encoding for cache files (order of keys unspecified).
+function M.encode_fast(v)
+	if in_rex() then
+		local ok, text = pcall(rex.json.encode, v)
+		if ok and type(text) == "string" then
+			return text
+		end
+	end
+	return M.encode(v)
 end
 
 return M

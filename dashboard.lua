@@ -1,8 +1,9 @@
 -- The dashboard. Runs as `rex do dashboard.lua session=<id> window=<id>
 -- origin=<block>` in the float the action rex_session_tree_dashboard opened.
--- It reads the repo of the origin pane, scans the transcripts itself (the
--- repo's project folders first, then the rest, cached in index-cache.json), and
--- builds the live map from ~/.claude/sessions plus the panes of all sessions.
+-- It reads the repo of the origin pane, scans the transcripts of that repo's
+-- project folders itself (cached per folder: manifest.json plus
+-- projects/<slug>.json, lib/cache.lua; a parent in another folder is loaded
+-- lazily through the manifest), and builds the live map from ~/.claude/sessions plus the panes of all sessions.
 -- Keys: Enter/o/f act; q / Esc close (Esc clears a filter first).
 -- It floats at first. The user may dock it into the tiled layout (Rex move
 -- shortcuts); it notices through session_view_changed (dash.placement):
@@ -30,6 +31,7 @@ local tree_mod = dofile(dir .. "lib/tree.lua")
 local switch = dofile(dir .. "lib/switch.lua")
 local repo_mod = dofile(dir .. "lib/repo.lua")
 local index_mod = dofile(dir .. "lib/index.lua")
+local cache_mod = dofile(dir .. "lib/cache.lua")
 local live_mod = dofile(dir .. "lib/live.lua")
 local nav = dofile(dir .. "lib/nav.lua")
 local tui = dofile(dir .. "lib/tui.lua")
@@ -118,14 +120,19 @@ save_deb.last = clock() -- the first save comes SAVE_EVERY after the start (or w
 local idx_gen, repos_gen = sched.gen(), sched.gen()
 
 local idx = index_mod.new()
+local cache = cache_mod.new(state.default, { claude_dir = idx.claude_dir })
 local repos = repo_mod.new()
+local repos_dirty = false -- repos.json needs a write
+local slugs, slug_set = {}, {} -- project folders of the repo (scanned), as list and set
+local scope_id = 0 -- bumped whenever the set of folders is chosen again
+local discovered_for = -1
+local save_items, save_pos = nil, 1 -- a save in progress (cache:plan_save items)
 local lm = livemap_mod.new()
 local feed = livefeed_mod.new({ jobs = jobs })
 local live_raw = {} -- sessionId -> live entry, from the sessions files
 local live_sig, lm_seen = "", -1
-local stage = "init" -- init -> boot -> prefer -> rest -> idle
+local stage = "init" -- init -> boot -> loading -> prefer -> idle
 local scan_now, scan_epoch = false, 0
-local prefer
 local attached = {} -- Rex session id -> true
 local view_pending = {}
 local last_refresh, last_reconcile = -math.huge, clock()
@@ -136,7 +143,8 @@ local check_placement, adopt_origin
 local last_age_mark = 0
 local first_scan_saved = false
 local first_tree = false
-local cold_start = false -- no cache yet: save as soon as the first full scan is done
+local cold_start = false -- no cache yet: save as soon as the first scan is done
+local lazy_busy = 0 -- single transcripts being read for a parent in another folder
 
 -- Origin pane --------------------------------------------------------------------
 local function origin_cwd(blk)
@@ -272,7 +280,38 @@ end
 
 local function on_resolved()
 	repos_gen:bump()
+	repos_dirty = true
 	save_deb:mark()
+end
+
+--- A fork parent / continued-in target in a folder outside the repo's own:
+--- the manifest says which folder; its shard is loaded (a task), and when that
+--- has no entry for it, just that transcript is read.
+local function resolve_ref(w)
+	tasks:push(function()
+		if not idx.loaded[w.slug] then
+			cache:load_shard(idx, w.slug)
+			idx_gen:bump()
+		end
+		local path = idx.claude_dir .. "/projects/" .. w.slug .. "/" .. w.id .. ".jsonl"
+		if idx.files[path] then
+			return
+		end
+		lazy_busy = lazy_busy + 1
+		idx:scan_async(jobs, {
+			slugs = { w.slug },
+			filter = function(p)
+				return p == path
+			end,
+			queue = tasks,
+			on_change = function()
+				idx_gen:bump()
+				save_deb:mark()
+			end,
+		}, function()
+			lazy_busy = lazy_busy - 1
+		end)
+	end)
 end
 
 --- Rebuilds sessions and the tree from the index; asks git (in the background)
@@ -285,8 +324,14 @@ local function rebuild_tree()
 	for path, e in pairs(idx.files) do
 		for cwd in pairs(e.s.cwds) do
 			if not repos:peek(cwd) then
-				repos:resolve_async(jobs, cwd, { front = prefer and prefer(path) or false }, on_resolved)
+				repos:resolve_async(jobs, cwd, { front = slug_set[index_mod.slug_of(path)] or false }, on_resolved)
 			end
+		end
+	end
+	for _, w in ipairs(cache:wanted(P.sessions)) do
+		if not slug_set[w.slug] then -- the folders of the repo are scanned anyway
+			cache.tried_refs[w.id] = true
+			resolve_ref(w)
 		end
 	end
 	P.rows_dirty, P.dirty = true, true
@@ -298,17 +343,50 @@ local function rebuild_tree()
 end
 local tree_d = sched.derived({ idx_gen, repos_gen }, rebuild_tree, clock, 0.15)
 
+local bg_start = 0
+local function has_time()
+	return clock() - bg_start < BG_BUDGET
+end
+
+--- Writes what changed: one file per call (all of them when force), so no
+--- turn is long. Only changed shards, the manifest when it changed, and
+--- repos.json when a cwd was resolved. Atomic writes (temp + rename); another
+--- dashboard writes only its own shards, the manifest is merged on write.
 local function do_save(force)
-	if not save_deb:due(force) then
-		return
+	if not save_items then
+		if not save_deb:due(force) then
+			return
+		end
+		save_items = cache:plan_save(idx, repo_of)
+		if repos_dirty then
+			save_items[#save_items + 1] = {
+				name = "repos",
+				fn = function()
+					local _, n = state.write("repos.json", repos.cache, { fast = true })
+					repos_dirty = false
+					return n or 0
+				end,
+			}
+		end
+		save_pos = 1
+		save_deb.t0, save_deb.bytes = prof.start(), 0
 	end
-	local t0 = prof.start()
-	-- Atomic (temp + rename); two dashboards may write the same files, and
-	-- the last writer wins. Both are regenerable.
-	state.write("index-cache.json", idx:dump())
-	state.write("repos.json", repos.cache)
-	save_deb:done()
-	prof.stop("save_cache", t0)
+	while save_pos <= #save_items do
+		local it = save_items[save_pos]
+		save_pos = save_pos + 1
+		local t0 = prof.start()
+		local n = it.fn() or 0
+		save_deb.bytes = save_deb.bytes + n
+		prof.stop("save." .. it.name, t0)
+		if not force and not has_time() then
+			break
+		end
+	end
+	if save_pos > #save_items then
+		save_items = nil
+		save_deb:done()
+		prof.note(string.format("save_cache done bytes=%d", save_deb.bytes))
+	end
 end
 
 local function start_scan(which)
@@ -317,9 +395,10 @@ local function start_scan(which)
 	end
 	scan_now = true
 	local epoch = scan_epoch
+	local my_scope = scope_id
 	local t0 = prof.start()
 	idx:scan_async(jobs, {
-		filter = which == "prefer" and prefer or nil,
+		slugs = slugs,
 		parallel = 2,
 		queue = tasks,
 		on_change = function()
@@ -332,23 +411,119 @@ local function start_scan(which)
 		end
 		scan_now = false
 		prof.stop("scan." .. which, t0)
-		if ok and which == "prefer" then
-			stage = "rest"
-		elseif ok and which == "rest" then
+		if ok and which == "prefer" and my_scope == scope_id then
 			stage = "idle"
 		end
 	end)
 end
 
---- After the repo of the origin pane is known: what the cache has, then scan.
-local function begin_scans(cwd)
-	local cached = {}
-	for path, e in pairs(idx.files) do
-		cached[path] = e.s
+--- Folders the manifest does not know yet: a listing of projects/ (once per
+--- choice of folders). Those whose name could belong to the repo join the
+--- scanned folders; the others only get their session ids registered in the
+--- manifest (file names, nothing is read), so a parent there resolves later.
+local function discover()
+	if discovered_for == scope_id then
+		return
 	end
-	prefer = dash.prefer(P.repo, cwd, cached, repo_of)
-	idx_gen:bump() -- shows what the cache already has
-	stage = "prefer"
+	discovered_for = scope_id
+	local my_scope = scope_id
+	local names = {}
+	jobs:submit({
+		kind = "ls",
+		argv = { "ls", "-1", idx.claude_dir .. "/projects" },
+		timeout = 10,
+		on_line = function(line)
+			names[#names + 1] = line
+		end,
+		on_done = function(res)
+			if not res.ok or my_scope ~= scope_id then
+				return
+			end
+			local known = {}
+			for _, n in ipairs(cache:slug_names()) do
+				known[n] = true
+			end
+			local unknown = {}
+			for _, n in ipairs(names) do
+				if not known[n] and not slug_set[n] then
+					unknown[#unknown + 1] = n
+				end
+			end
+			if #unknown == 0 then
+				return
+			end
+			local mine = dash.repo_slugs(P.repo, P.origin_cwd, unknown, function()
+				return {}
+			end)
+			local is_mine = {}
+			for _, n in ipairs(mine) do
+				is_mine[n] = true
+				slugs[#slugs + 1] = n
+				slug_set[n] = true
+			end
+			if #mine > 0 then
+				last_refresh = -math.huge -- scan them at once
+			end
+			local others = {}
+			for _, n in ipairs(unknown) do
+				if not is_mine[n] then
+					others[#others + 1] = n
+				end
+			end
+			if #others == 0 then
+				return
+			end
+			idx:list_slugs_async(jobs, others, function(found)
+				if not found then
+					return
+				end
+				for _, n in ipairs(others) do
+					cache:note_sessions(n, found[n] or {})
+				end
+				save_deb:mark()
+			end)
+		end,
+	})
+end
+
+--- After the repo of the origin pane is known: choose its project folders
+--- (the manifest's, plus those whose name fits), load their shards (one task
+--- each), then scan only those folders.
+local function begin_scans(cwd)
+	scope_id = scope_id + 1
+	slugs = dash.repo_slugs(P.repo, cwd, cache:slug_names(), function(n)
+		return cache:slug_repos(n)
+	end)
+	slug_set = {}
+	for _, n in ipairs(slugs) do
+		slug_set[n] = true
+	end
+	stage = "loading"
+	local my_scope = scope_id
+	local pending = #slugs
+	local t0 = prof.start()
+	local function finished()
+		prof.stop("shards.load", t0)
+		prof.note(string.format("shards loaded: %d bytes, %d shards", cache.read_bytes, cache.read_shards))
+		idx_gen:bump() -- shows what the cache has
+		if my_scope == scope_id then
+			stage = "prefer"
+		end
+	end
+	if pending == 0 then
+		return finished()
+	end
+	for _, n in ipairs(slugs) do
+		tasks:push(function()
+			if my_scope == scope_id then
+				cache:load_shard(idx, n)
+			end
+			pending = pending - 1
+			if pending == 0 then
+				finished()
+			end
+		end)
+	end
 end
 
 local function refresh_branch()
@@ -398,8 +573,7 @@ function adopt_origin(blk)
 		elseif changed then
 			P.tree, P.selected_key, P.sel, P.scroll = nil, nil, 1, 0
 			P.rows_dirty = true
-			prefer = dash.prefer(P.repo, cwd, nil, repo_of)
-			idx_gen:bump()
+			begin_scans(cwd)
 		end
 		if changed then
 			P.branch = nil
@@ -411,13 +585,19 @@ end
 
 local function boot()
 	state.ensure()
-	local cache = state.read("index-cache.json")
-	if cache then
-		idx:load(cache)
-	end
-	cold_start = cache == nil
+	state.ensure("projects")
 	-- Known cwd -> repo answers from the last run.
-	repos:seed(state.read("repos.json"))
+	local rj, rtext = state.read("repos.json")
+	repos:seed(rj)
+	local t0 = prof.start()
+	local how = cache:migrate(function(cwd)
+		return repos:peek(cwd)
+	end)
+	if how then
+		prof.stop("migrate." .. how, t0)
+	end
+	cold_start = not cache:load_manifest()
+	prof.note(string.format("start read: manifest %d bytes, repos.json %d bytes", cache.read_bytes, rtext and #rtext or 0))
 	for _, s in ipairs((rex.call("session.list") or {}).sessions or {}) do
 		attach_session(s.session_id)
 	end
@@ -426,11 +606,6 @@ local function boot()
 end
 
 -- Background work ---------------------------------------------------------------------
-local bg_start = 0
-local function has_time()
-	return clock() - bg_start < BG_BUDGET
-end
-
 local function refresh()
 	last_refresh = clock()
 	feed:cycle(function(map)
@@ -439,6 +614,7 @@ local function refresh()
 	end)
 	if stage == "idle" and not scan_now then
 		start_scan("idle")
+		discover()
 	end
 	refresh_branch()
 	-- relative ages in the rows move with the clock
@@ -477,7 +653,7 @@ local function background()
 		apply_live()
 		lap("apply_live")
 	end
-	if (stage == "prefer" or stage == "rest") and not scan_now then
+	if stage == "prefer" and not scan_now then
 		start_scan(stage)
 		lap("start_scan")
 	end
@@ -497,10 +673,13 @@ local function background()
 	if has_time() and quiet:is_quiet() then
 		do_save(false)
 	end
-	local scanning = stage ~= "idle" or scan_now or repos:resolving() > 0 or jobs:busy("jq") > 0
+	local scanning = stage ~= "idle" or scan_now or lazy_busy > 0 or repos:resolving() > 0 or jobs:busy("jq") > 0
 	if scanning ~= P.scanning then
 		P.scanning = scanning
 		P.dirty = true
+		if not scanning then
+			prof.note("scan done (full tree)")
+		end
 		if not scanning and not first_scan_saved then
 			first_scan_saved = true
 			if cold_start then
@@ -712,7 +891,10 @@ local function key(k)
 		scan_now = false
 		first_scan_saved = false
 		idx = index_mod.new()
+		cache = cache_mod.new(state.default, { claude_dir = idx.claude_dir })
 		repos = repo_mod.new()
+		slugs, slug_set, save_items = {}, {}, nil
+		scope_id = scope_id + 1
 		P.tree, P.sessions = nil, {}
 		stage = "init"
 		set_status("rescanning...", false)

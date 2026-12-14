@@ -6,15 +6,56 @@ Internals of rex-session-tree. For installation and usage see the [README](../RE
 
 `dashboard.lua` (started by `rex do` inside the layer) resolves the origin
 pane's folder to its repo, scans the transcripts itself and shows the tree at
-once with a "scanning..." note. The repo's project folders are read first (the
-folder name is a lossy slug of the path, so cached folders of sessions with a
-cwd in the repo count too), then everything else, so fork parents in other repos
-resolve. The cache (`index-cache.json`, `repos.json`) lives in the state dir and
-is written atomically (temp file and rename; a concurrent writer is fine, the
-last one wins, both are regenerable). A warm cache gives the full tree in well
-under a second. Nothing runs after the dashboard closes (the commands it
+once with a "scanning..." note. Only the repo's project folders are read: the
+cache is split per Claude project folder (the "slug", the folder name under
+`~/.claude/projects`; see below), and the popup loads the shards of the folders
+that the manifest lists for the repo, plus the folders whose slug starts with
+the slug of the repo folder or of the origin cwd (the slug is lossy, so this is
+a guess; `dash.repo_slugs`). A warm start reads the manifest, `repos.json` and
+those shards only. Nothing runs after the dashboard closes (the commands it
 started are killed on close, and Rex stops them if the pane is closed from
 outside).
+
+### Cache layout
+
+```
+state/rex-session-tree/
+  manifest.json          { version, claude_dir, sessions: {sessionId -> slug},
+                           slugs: {slug -> {repos: [repoKey...]}} }
+  projects/<slug>.json   one shard per folder: index:dump(slug) (offsets,
+                         sizes, mtimes, summaries, subagent metas)
+  repos.json             cwd -> repo key
+```
+
+Code: `lib/cache.lua` (manifest, shards, save plan), `lib/index.lua`
+(`slugs` option of scans, `dump(slug)`/`load(data, slug)`, dirty tracking per
+slug), `lib/state.lua` (stores), `lib/json.lua` (`encode` sorted for golden/CLI
+output, `encode_fast` = `rex.json.encode` inside Rex for cache files; it falls
+back to `encode` under luajit).
+
+- Cross-repo references: when a loaded session has a fork parent or
+  continued-in target that is not loaded, the manifest says which folder holds
+  it; that shard is loaded lazily (a task), or, when it has no entry, just that
+  transcript is read. A session the manifest does not know stays a ghost
+  "missing" row. Lazily loaded folders are not scanned.
+- Unknown folders (not in the manifest): once per choice of folders, one `ls`
+  of `projects/`. Names that could belong to the repo join the scanned folders;
+  the others only get their session ids (file names, nothing read) registered
+  in the manifest, so a parent there can be found later.
+- Saving (every 30 s while dirty, not within 300 ms of a key, and at close):
+  one file per call, only changed shards (`idx.dirty`), the manifest when its
+  content changed, `repos.json` when a cwd was resolved. All writes are atomic
+  (temp and rename). Two dashboards write only their own shards; the manifest
+  is merged with the one on disk right before writing (union, this process's
+  changes win per key). A shard changed by two dashboards at once is
+  last-writer-wins (it is regenerable).
+- Migration: if `index-cache.json` (version 2) exists and there is no
+  manifest, it is split once into shards and a manifest (using `repos.json`
+  for the repos), then deleted, so cross-repo parents resolve at once; an
+  unusable old file is just deleted and everything is rebuilt. The cache
+  version is 3; a manifest or shard of another version is ignored.
+- Caveats: manifest `sessions` entries of deleted transcripts are not pruned;
+  the CLI does not use the cache (always a full blocking scan).
 
 Responsiveness: the dashboard never waits for an external command. Rex only
 delivers `rex.exec.start` output, timers and events while the script is not
@@ -64,6 +105,6 @@ rex do cli.lua repo=/path/to/repo
 luajit tests/run.lua                         # tests (golden files in tests/golden)
 ```
 
-State files live in `~/.config/rex/state/rex-session-tree/`.
+State files (manifest, per-folder shards, repos.json) live in `~/.config/rex/state/rex-session-tree/`.
 The CLI hides prompt snippets of `↺` rows unless `snippets=1`, and shows times
 in UTC (the dashboard uses the local zone).

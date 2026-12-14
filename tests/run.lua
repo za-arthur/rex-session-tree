@@ -10,6 +10,8 @@ REX_ST_HEADLESS = true
 local sys = dofile(root .. "/lib/sys.lua")
 local json = dofile(root .. "/lib/json.lua")
 local index = dofile(root .. "/lib/index.lua")
+local state = dofile(root .. "/lib/state.lua")
+local cache_mod = dofile(root .. "/lib/cache.lua")
 local tree = dofile(root .. "/lib/tree.lua")
 local render = dofile(root .. "/lib/render.lua")
 local live = dofile(root .. "/lib/live.lua")
@@ -725,17 +727,11 @@ do
 	ok("dash after: a split closes it and focuses the split", d.close and d.focus_block == "B9")
 
 	-- scan order
-	local cached = {
-		["/c/projects/-w-other-place/a.jsonl"] = { cwds = { ["/w/other/place"] = {} } },
-		["/c/projects/-x-unrelated/b.jsonl"] = { cwds = { ["/x/unrelated"] = {} } },
-	}
-	local pref = dash.prefer("/home/u/repo/.git", "/home/u/repo/sub", cached, function(cwd)
-		return cwd == "/w/other/place" and "/home/u/repo/.git" or nil
-	end)
-	ok("dash prefer: slug of the repo folder", pref("/c/projects/-home-u-repo/x.jsonl"))
-	ok("dash prefer: worktree below the repo folder", pref("/c/projects/-home-u-repo--worktrees-feat/x.jsonl"))
-	ok("dash prefer: cached cwd in the repo", pref("/c/projects/-w-other-place/z.jsonl"))
-	ok("dash prefer: unrelated folder is later", not pref("/c/projects/-x-unrelated/b.jsonl"))
+	local names = { "-home-u-repo", "-home-u-repo--worktrees-feat", "-w-other-place", "-x-unrelated" }
+	local mf = { ["-w-other-place"] = { "/home/u/repo/.git" } }
+	local picked = dash.repo_slugs("/home/u/repo/.git", "/home/u/repo/sub", names, function(n) return mf[n] end)
+	ok("dash repo_slugs: repo folder, its worktrees and the manifest's folders", table.concat(picked, ",") == "-home-u-repo,-home-u-repo--worktrees-feat,-w-other-place")
+	ok("dash repo_slugs: an unrelated folder is not picked", #dash.repo_slugs("/home/u/repo/.git", nil, { "-x-unrelated" }, function() return nil end) == 0)
 	ok("dash repo root / slug / pwd", dash.repo_root("/a/b/.git") == "/a/b" and dash.repo_root("cwd:/a/c") == "/a/c" and dash.slug("/a/b.c_d") == "-a-b-c-d"
 		and dash.pwd_path("file://host/Users/me/a%20b") == "/Users/me/a b" and dash.pwd_path("bogus") == nil)
 	local scan_idx = index.new({ claude_dir = root .. "/tests/fixtures/multi" })
@@ -1138,6 +1134,222 @@ do
 	local moved_clean = not P2.rows_dirty
 	tui.common_key(P2, "/")
 	ok("tui.common_key: moving keeps the rows, folding/filter marks them stale", moved_clean and P2.rows_dirty == true)
+end
+
+-- Per-folder cache: manifest + shards -----------------------------------------------
+do
+	local P_ID = "11111111-1111-4111-8111-111111111111" -- the fork parent, in folder -fx-repoP
+	local C_ID = "22222222-2222-4222-8222-222222222222" -- the fork, in folder -fx-repoA
+	local tmp = mktmp()
+	local cd = tmp .. "/claude"
+	local fxdir = root .. "/tests/fixtures/fork/projects/-fx-repoA"
+	sh("mkdir -p " .. cd .. "/projects/-fx-repoP " .. cd .. "/projects/-fx-repoA " .. tmp .. "/state")
+	sh(string.format("sed 's#/fx/repoA#/fx/repoP#g' %s/%s.jsonl > %s/projects/-fx-repoP/%s.jsonl", fxdir, P_ID, cd, P_ID))
+	sh(string.format("cp %s/%s.jsonl %s/33333333-3333-4333-8333-333333333333.jsonl %s/projects/-fx-repoA/", fxdir, C_ID, fxdir, cd))
+	local function repo_of(cwd) return cwd end -- every cwd is its own repo
+	local function logged_store(dirpath)
+		local st = state.open(dirpath)
+		st.log = {}
+		local w = st.write
+		st.write = function(self, name, ...)
+			self.log[#self.log + 1] = name
+			return w(self, name, ...)
+		end
+		return st
+	end
+	local function counting_exec()
+		local n = { jq = 0 }
+		return n, function(argv, opts)
+			if argv[1] == "/bin/sh" and tostring(argv[3] or ""):find("jq", 1, true) then
+				n.jq = n.jq + 1
+			end
+			return sys.exec(argv, opts)
+		end
+	end
+	local function popup(st, slugs, ex)
+		local idx = index.new({ claude_dir = cd, exec = ex })
+		local c = cache_mod.new(st, { claude_dir = cd })
+		c:load_manifest()
+		for _, slug in ipairs(slugs) do
+			c:load_shard(idx, slug)
+		end
+		return idx, c
+	end
+	local function save(idx, c)
+		for _, it in ipairs(c:plan_save(idx, repo_of)) do
+			it.fn()
+		end
+	end
+
+	-- two popups started before either saved; each writes only its own shard
+	local st = logged_store(tmp .. "/state")
+	local ia, ca = popup(st, {})
+	local ip, cp = popup(st, {})
+	ia:scan(nil, { slugs = { "-fx-repoA" } })
+	ip:scan(nil, { slugs = { "-fx-repoP" } })
+	save(ip, cp)
+	save(ia, ca)
+	local logged = table.concat(st.log, ",")
+	ok("cache: each popup writes only its own shard", logged:find("projects/-fx-repoP.json", 1, true) and logged:find("projects/-fx-repoA.json", 1, true) and select(2, logged:gsub("projects/", "")) == 2)
+	local m = st:read("manifest.json")
+	ok("cache: manifest merge keeps both writers' sessions and slugs", m.sessions[P_ID] == "-fx-repoP" and m.sessions[C_ID] == "-fx-repoA" and m.slugs["-fx-repoP"] and m.slugs["-fx-repoA"]
+		and m.slugs["-fx-repoA"].repos[1] == "/fx/repoA")
+	ok("cache: shard file names are safe", cache_mod.shard_name("-a/b c") == "projects/-a%2fb%20c.json")
+
+	-- conflicting key: the last writer wins; unrelated keys survive
+	local cx = cache_mod.new(st, { claude_dir = cd })
+	cx:load_manifest()
+	cx:note_sessions("-fx-repoA", { C_ID })
+	cx.manifest.sessions[C_ID] = "-fx-other"
+	cx.dirty_sessions[C_ID] = true
+	cx.manifest.sessions["new-id"] = "-fx-other"
+	cx.dirty_sessions["new-id"] = true
+	for _, it in ipairs(cx:plan_save(index.new({ claude_dir = cd }), repo_of)) do it.fn() end
+	local m2 = st:read("manifest.json")
+	ok("cache: manifest conflict is last-writer-wins per key, the rest is kept", m2.sessions[C_ID] == "-fx-other" and m2.sessions["new-id"] == "-fx-other" and m2.sessions[P_ID] == "-fx-repoP")
+	-- put the right mapping back
+	local cy = cache_mod.new(st, { claude_dir = cd })
+	cy:load_manifest()
+	cy.manifest.sessions[C_ID] = "-fx-repoA"
+	cy.dirty_sessions[C_ID] = true
+	cy.manifest.sessions["new-id"] = nil
+	cy.dirty_sessions["new-id"] = true
+	for _, it in ipairs(cy:plan_save(index.new({ claude_dir = cd }), repo_of)) do it.fn() end
+
+	-- shard selection: a popup in /fx/repoA loads only its folder
+	local names = { "-fx-repoA", "-fx-repoP" }
+	local n_exec, ex = counting_exec()
+	local c3 = cache_mod.new(st, { claude_dir = cd })
+	ok("cache: manifest is found", c3:load_manifest())
+	local picked = dash.repo_slugs("/fx/repoA", "/fx/repoA", c3:slug_names(), function(n) return c3:slug_repos(n) end)
+	ok("cache: shard selection for a repo", table.concat(picked, ",") == "-fx-repoA" and table.concat(c3:slug_names(), ",") == table.concat(names, ","))
+	local i3 = index.new({ claude_dir = cd, exec = ex })
+	for _, slug in ipairs(picked) do c3:load_shard(i3, slug) end
+	ok("cache: only the repo's shard was read", c3.read_shards == 1 and i3.loaded["-fx-repoA"] and not i3.loaded["-fx-repoP"])
+	local before = stable(i3)
+	i3:scan(nil, { slugs = picked })
+	ok("cache: a warm scan of the folder reads nothing and changes nothing", n_exec.jq == 0 and stable(i3) == before and #i3:dirty_slugs() == 0)
+
+	-- cross-repo fork: ghost until the manifest-found shard is loaded lazily
+	local sess = i3:export()
+	local function tree_of(sessions)
+		return tree.build(sessions, repo_of, "/fx/repoA")
+	end
+	local function find_node(t, id)
+		local function walk(list)
+			for _, n in ipairs(list) do
+				if n.id == id then return n end
+				local f = walk(n.children or {})
+				if f then return f end
+			end
+		end
+		for _, b in ipairs(t.branches or t.groups or {}) do
+			local f = walk(b.children or b.sessions or b.roots or {})
+			if f then return f end
+		end
+		return walk(t.roots or {})
+	end
+	local ghost0 = find_node(tree_of(sess), C_ID)
+	ok("cache: before the lazy load the parent is a ghost (missing)", ghost0 and ghost0.ghost and ghost0.ghost.reason == "missing")
+	local want = c3:wanted(sess)
+	ok("cache: the manifest says where the referenced parent is", #want == 1 and want[1].id == P_ID and want[1].slug == "-fx-repoP")
+	ok("cache: lazy shard load", c3:load_shard(i3, want[1].slug) and i3:export()[P_ID] ~= nil and n_exec.jq == 0)
+	ok("cache: the lazily loaded parent is known (other repo)", (function()
+		local n = find_node(tree_of(i3:export()), C_ID)
+		return n and n.ghost and n.ghost.reason == "other repo"
+	end)())
+	ok("cache: nothing more wanted after the load", #c3:wanted(i3:export()) == 0)
+	ok("cache: lazily loaded shard is not dirty", #i3:dirty_slugs() == 0)
+
+	-- unknown parent (not in the manifest): stays a ghost, nothing wanted
+	local i4, c4 = popup(st, { "-fx-repoA" })
+	c4.manifest.sessions[P_ID] = nil
+	ok("cache: unknown parent is not looked up and stays missing", #c4:wanted(i4:export()) == 0 and (function()
+		local n = find_node(tree_of(i4:export()), C_ID)
+		return n and n.ghost and n.ghost.reason == "missing"
+	end)())
+
+	-- dirty-only saves
+	st.log = {}
+	save(i3, c3)
+	ok("cache: nothing dirty, nothing written", #st.log == 0)
+	local af = cd .. "/projects/-fx-repoA/33333333-3333-4333-8333-333333333333.jsonl"
+	append(af, '{"type":"ai-title","aiTitle":"Dirty one"}\n')
+	i3:scan(nil, { slugs = picked })
+	ok("cache: a changed file marks only its folder dirty", table.concat(i3:dirty_slugs(), ",") == "-fx-repoA")
+	save(i3, c3)
+	ok("cache: only the dirty shard is written", table.concat(st.log, ",") == "projects/-fx-repoA.json" and #i3:dirty_slugs() == 0)
+	local i5 = popup(st, { "-fx-repoA" })
+	ok("cache: the saved shard round-trips", i5:export()["33333333-3333-4333-8333-333333333333"].ai == "Dirty one")
+	-- a repo resolved later changes the manifest only
+	st.log = {}
+	local c6 = cache_mod.new(st, { claude_dir = cd })
+	c6:load_manifest()
+	save(i5, c6)
+	ok("cache: manifest alone is rewritten only when its content changed", #st.log == 0)
+
+	-- incremental (restart per step, per shard) equals full
+	for _, case in ipairs({ "fork", "multi", "chain", "edit" }) do
+		local src = root .. "/tests/fixtures/" .. case
+		local t2 = mktmp()
+		local files = sh("cd " .. src .. " && find projects -name '*.jsonl'"):gmatch("[^\n]+")
+		local full, slugset = {}, {}
+		for rel in files do
+			full[rel] = sys.read_file(src .. "/" .. rel)
+			sh("mkdir -p " .. t2 .. "/" .. rel:match("^(.*)/[^/]+$"))
+			slugset[rel:match("^projects/([^/]+)/")] = true
+		end
+		local slug_list = {}
+		for sl in pairs(slugset) do slug_list[#slug_list + 1] = sl end
+		table.sort(slug_list)
+		local snap, last = {}, {}
+		for step = 1, 3 do
+			for rel, data in pairs(full) do
+				write(t2 .. "/" .. rel, data:sub(1, step == 3 and #data or math.floor(#data * step * 0.37)))
+			end
+			for _, sl in ipairs(slug_list) do
+				local ix = index.new({ claude_dir = t2 })
+				if snap[sl] then ix:load(json.decode(snap[sl]), sl) end
+				ix:scan(nil, { slugs = { sl } })
+				snap[sl], last[sl] = json.encode_fast(ix:dump(sl)), ix
+			end
+		end
+		local merged = {}
+		for _, sl in ipairs(slug_list) do
+			for id, e in pairs(last[sl]:export()) do
+				e.mtime = nil
+				merged[id] = e
+			end
+		end
+		ok("cache: shard-by-shard incremental equals full: " .. case, json.encode(merged) == export_of(src))
+	end
+	ok("json: encode_fast falls back to the sorted encoder outside Rex", json.encode_fast({ b = 1, a = { 2 } }) == '{"a":[2],"b":1}')
+
+	-- migration from the old single file
+	local t3 = mktmp()
+	sh("mkdir -p " .. t3 .. "/state")
+	local old = index.new({ claude_dir = cd })
+	old:scan()
+	local legacy = old:dump()
+	legacy.version = 2
+	local st3 = state.open(t3 .. "/state")
+	st3:write("index-cache.json", legacy)
+	local c7 = cache_mod.new(st3, { claude_dir = cd })
+	ok("migrate: the old file is split once", c7:migrate(repo_of) == "split")
+	ok("migrate: old file removed, shards and manifest written", sys.read_file(st3:path("index-cache.json")) == nil
+		and sys.read_file(st3:path("projects/-fx-repoA.json")) ~= nil and sys.read_file(st3:path("projects/-fx-repoP.json")) ~= nil)
+	local c8 = cache_mod.new(st3, { claude_dir = cd })
+	ok("migrate: the manifest knows sessions and repos", c8:load_manifest() and c8:slug_of_session(P_ID) == "-fx-repoP" and c8:slug_repos("-fx-repoP")[1] == "/fx/repoP")
+	local i8 = index.new({ claude_dir = cd })
+	c8:load_shard(i8, "-fx-repoA")
+	c8:load_shard(i8, "-fx-repoP")
+	ok("migrate: shards hold what the old file held", stable(i8) == stable(old))
+	ok("migrate: nothing to do the second time", c8:migrate(repo_of) == nil)
+	local c9 = cache_mod.new(state.open(t3 .. "/state2"), { claude_dir = cd })
+	sh("mkdir -p " .. t3 .. "/state2")
+	c9.store:write("index-cache.json", { version = 1, files = {} })
+	ok("migrate: an old file of another version is dropped", c9:migrate(repo_of) == "dropped" and sys.read_file(c9.store:path("index-cache.json")) == nil)
+	sh("rm -rf " .. tmp .. " " .. t3)
 end
 
 print(string.format("\n%d passed, %d failed", passed, failed))
