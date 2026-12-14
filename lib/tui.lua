@@ -1,6 +1,5 @@
--- Terminal plumbing shared by panel.lua (sidebar) and dashboard.lua (float):
--- raw tty, key reading, size sync, the main loop and the key handling that is
--- identical in both (move, fold, filter). Nothing here knows about sessions.
+-- Terminal plumbing for dashboard.lua: raw tty, key reading, size sync and the
+-- common key handling (move, fold, filter). Nothing here knows about sessions.
 local dir = debug.getinfo(1, "S").source:match("^@?(.*/)") or "./"
 local nav = dofile(dir .. "nav.lua")
 local render = dofile(dir .. "render.lua")
@@ -212,55 +211,6 @@ function M.poll_keys(on_key, on_error)
 			end
 		end
 	end
-end
-
---- The main loop. o = {
----   P            state table (P.dirty is the redraw flag)
----   on_key(k)    a key name from key_of (errors are caught and passed to on_error)
----   draw()
----   ticks        { { every = n, at = m, fn = f } ... } run when iter % n == m % n
----   on_error(msg)
----   idle         seconds to sleep when no key came (default 0.03)
---- } Returns the error that stopped it, if any. Ends only through an error or
---- an explicit rex.stop in a handler.
-function M.run(o)
-	local P = o.P
-	local iter = 0
-	local ok, err = pcall(function()
-		while true do
-			iter = iter + 1
-			for _, t in ipairs(o.ticks or {}) do
-				if iter % t.every == (t.at or 0) % t.every then
-					local tok, terr = pcall(t.fn)
-					if not tok and o.on_error then
-						o.on_error(tostring(terr))
-					end
-				end
-			end
-			local k = io.read(1)
-			if k then
-				local key = M.key_of(k)
-				if key then
-					local kok, kerr = pcall(o.on_key, key)
-					if not kok and o.on_error then
-						o.on_error(tostring(kerr))
-					end
-				end
-				P.dirty = true
-			end
-			if P.dirty then
-				P.dirty = false
-				local dok, derr = pcall(o.draw)
-				if not dok then
-					io.write("\27[H\27[2J" .. tostring(derr))
-				end
-			end
-			if not k then
-				rex.sleep(o.idle or 0.03)
-			end
-		end
-	end)
-	return not ok and err or nil
 end
 
 return M

@@ -80,7 +80,7 @@ function M:on_process(block_id, session_id, foreground, ancestors)
 		if not session_id then
 			return false
 		end
-		-- Not placed in a window yet (or a sidebar/dashboard): kept so that the pids
+		-- Not placed in a window yet (or a dashboard): kept so that the pids
 		-- are right once the view names the block; the view drops it if it is not ours.
 		self.blocks[block_id] = { session_id = session_id, pids = set, probed = true }
 		self.gen = self.gen + 1

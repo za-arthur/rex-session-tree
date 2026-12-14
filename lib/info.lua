@@ -1,5 +1,5 @@
 -- PURE: the inline info box (`p`) and the key help (`?`), as lines that fit a
--- given width (28 to 40 columns in the sidebar): values wrap, long ones clip.
+-- given width (28 to 40 columns in the dashboard): values wrap, long ones clip.
 local dir = debug.getinfo(1, "S").source:match("^@?(.*/)") or "./"
 local render = dofile(dir .. "render.lua")
 local tree = dofile(dir .. "tree.lua")
@@ -91,13 +91,13 @@ local help = {
 	{ "/", "filter (Enter ok, Esc off)" },
 	{ "r", "rescan" },
 	{ "?", "this help" },
-	{ "q", "hide sidebar" },
+	{ "q", "close" },
 }
 
 M.help = help
 M.rule = rule
 
---- entries: { { key, text } ... } (default: the sidebar's list).
+--- entries: { { key, text } ... } (default: the full list).
 function M.help_lines(width, entries)
 	local out = { rule("keys", width) }
 	for _, h in ipairs(entries or help) do

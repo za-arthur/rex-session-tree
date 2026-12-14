@@ -603,15 +603,13 @@ do
 	ok("guard: no input box -> no", not guard.screen_ok("just text\nmore text\n$ "))
 	ok("guard: bypass-permissions footer is fine", guard.screen_ok("x" .. box .. "\226\157\175 " .. box .. "  bypass permissions on"))
 	ok("guard: bash-mode prompt (!) -> no", not guard.screen_ok("x" .. box .. "! ls" .. box .. footer))
-	-- reconcile (watcher) ---------------------------------------------------
+	-- reconcile ---------------------------------------------------
 	ok("reconcile: session_created payload shape", reconcile.event_session_id({ session = { session_id = "S1" } }, {}) == "S1")
 	ok("reconcile: session_created flat shape", reconcile.event_session_id({ session_id = "S2" }, {}) == "S2")
 	ok("reconcile: session_created falls back to ctx", reconcile.event_session_id({}, { session_id = "S3" }) == "S3")
 	ok("reconcile: nothing -> nil", reconcile.event_session_id(nil, nil) == nil)
 	local un = reconcile.unattached({ { session_id = "A" }, { session_id = "B" }, { session_id = "C" } }, { B = true })
 	ok("reconcile: unattached sessions", #un == 2 and un[1] == "A" and un[2] == "C")
-	local miss = reconcile.sessions_missing_windows({ b1 = { session_id = "S", window_id = "W" }, b2 = { session_id = "T" }, b3 = { session_id = "T" }, b4 = { pids = {} } })
-	ok("reconcile: sessions with window-less blocks", #miss == 1 and miss[1] == "T")
 	ok("clear keys: ctrl-e, 20x ctrl-k, 20x ctrl-u, no esc", switch._clear_keys():sub(1, 1) == "\5" and #switch._clear_keys() == 41 and not switch._clear_keys():find("\27", 1, true))
 end
 
@@ -631,12 +629,11 @@ do
 		{ window_id = "W1", layers = { { kind = "tiled", blocks = {
 			{ block_id = "B1", creator_name = "com.superlogical.terminal", label = "shell" },
 			{ block_id = "B2", creator_name = "com.superlogical.terminal", label = "shell" },
-			{ block_id = "SB", creator_name = "com.superlogical.terminal", label = "Session Tree" },
 			{ block_id = "X", creator_name = "other", label = "shell" } } },
 		  { kind = "float", layer_id = "L1", blocks = { { block_id = "DB", creator_name = "com.superlogical.terminal", label = "Session Tree Dashboard" } } } } },
 		{ window_id = "W2", layers = { { kind = "tiled", blocks = { { block_id = "B3", creator_name = "com.superlogical.terminal", label = "shell" } } } } } } }
 	local entries = dash.terminal_blocks(view, "S1")
-	ok("dash blocks: terminals only, no sidebar or dashboard", #entries == 3 and entries[1].block_id == "B1" and entries[3].window_id == "W2")
+	ok("dash blocks: terminals only, no dashboard", #entries == 3 and entries[1].block_id == "B1" and entries[3].window_id == "W2")
 	local procs = { B1 = { foreground = { pid = 11 }, ancestors = { { pid = 10 } } }, B2 = { foreground = { pid = 21 } }, B3 = { foreground = { pid = 31 } } }
 	local blocks = dash.blocks_map(entries, procs)
 	ok("dash blocks: pids of foreground and ancestors", blocks.B1.pids[11] and blocks.B1.pids[10] and blocks.B2.pids[21] and blocks.B1.window_id == "W1")
@@ -650,7 +647,7 @@ do
 	ok("dash window state: origin is the last work block", ws.window_id == "W1" and ws.last_work_block == "B1")
 	ws = dash.window_state("GONE", blocks, "Wx")
 	ok("dash window state: unknown origin -> passed window, no anchor", ws.window_id == "Wx" and ws.last_work_block == nil)
-	-- the plan works from that state: in place into the idle Claude of the origin pane, no watcher
+	-- the plan works from that state: in place into the idle Claude of the origin pane
 	local plan = switch.plan({ id = "OLD", last_cwd = "/r" }, lv, dash.window_state("B1", blocks, "W1"))
 	ok("dash plan: idle claude in the origin pane -> inplace", plan.action == "inplace" and plan.block == "B1" and plan.id == "C1")
 	plan = switch.plan({ id = "OLD", last_cwd = "/r" }, lv, dash.window_state("B2", blocks, "W1"))
@@ -663,11 +660,50 @@ do
 
 	-- origin, float, size
 	ok("dash origin: the focused pane", dash.pick_origin(view.windows[1], "B2") == "B2")
-	ok("dash origin: focused sidebar -> first work pane", dash.pick_origin(view.windows[1], "SB") == "B1")
 	ok("dash origin: focused dashboard -> first work pane", dash.pick_origin(view.windows[1], "DB") == "B1")
-	ok("dash origin: nothing usable -> nil", dash.pick_origin({ layers = { { kind = "tiled", blocks = { { block_id = "SB", creator_name = "com.superlogical.terminal", label = "Session Tree" } } } } }, "SB") == nil)
-	local lid, bid = dash.find_float(view.windows[1])
-	ok("dash float: found by label", lid == "L1" and bid == "DB" and dash.find_float(view.windows[2]) == nil)
+	ok("dash origin: nothing usable -> nil", dash.pick_origin({ layers = { { kind = "tiled", blocks = { { block_id = "DB", creator_name = "com.superlogical.terminal", label = "Session Tree Dashboard" } } } } }, "DB") == nil)
+	local fd = dash.find_dashboard(view.windows[1])
+	ok("dash find: floating dashboard found by label", fd and fd.layer_id == "L1" and fd.block_id == "DB" and not fd.tiled and dash.find_dashboard(view.windows[2]) == nil)
+
+	-- docking: placement, closing after an action, following the focus, the toggle
+	local function docked_window(focused)
+		return { window_id = "W9", focused_block_id = focused, layers = { { kind = "tiled", layer_id = "T", blocks = {
+			{ block_id = "P1", creator_name = "com.superlogical.terminal", label = "shell" },
+			{ block_id = "P2", creator_name = "com.superlogical.terminal", label = "shell" },
+			{ block_id = "WEB", creator_name = "com.superlogical.browser", label = "web" },
+			{ block_id = "DK", creator_name = "com.superlogical.terminal", label = "Session Tree Dashboard" } } } } }
+	end
+	local fp = dash.placement(view, "DB")
+	ok("dash place: floating layer", fp and not fp.tiled and fp.window_id == "W1" and fp.layer_id == "L1")
+	local tp = dash.placement({ windows = { docked_window("P1") } }, "DK")
+	ok("dash place: tiled layer, with window and focus", tp and tp.tiled and tp.window_id == "W9" and tp.focused_block_id == "P1")
+	ok("dash place: unknown layer kind counts as floating", not dash.placement({ windows = { { window_id = "W", layers = { { kind = "weird", blocks = { { block_id = "Q" } } } } } } }, "Q").tiled)
+	ok("dash place: missing block or view -> nil", dash.placement(view, "NOPE") == nil and dash.placement(nil, "DB") == nil and dash.placement(view, nil) == nil)
+	ok("dash close: floating closes, tiled and unknown stay", dash.should_close_after_action(fp) and not dash.should_close_after_action(tp) and not dash.should_close_after_action(nil))
+	local da = dash.after_action("focused live session", false, "P1", "S1", tp)
+	ok("dash after: docked success stays open, focuses the target", not da.close and not da.err and da.focus_block == "P1" and da.focus_session == "S1")
+	da = dash.after_action("focused live session", false, "P1", "S1", fp)
+	ok("dash after: floating success closes", da.close and da.focus_block == "P1")
+	da = dash.after_action("busy", true, nil, nil, fp)
+	ok("dash after: error stays open even floating", not da.close and da.err)
+	ok("dash follow: docked, another terminal focused -> new origin", dash.follow_origin(tp, "DK", "P2") == "P1")
+	ok("dash follow: same as the origin -> nothing", dash.follow_origin(tp, "DK", "P1") == nil)
+	ok("dash follow: focus on the dashboard itself -> nothing", dash.follow_origin(dash.placement({ windows = { docked_window("DK") } }, "DK"), "DK", "P1") == nil)
+	ok("dash follow: focus on a non-terminal block -> nothing", dash.follow_origin(dash.placement({ windows = { docked_window("WEB") } }, "DK"), "DK", "P1") == nil)
+	ok("dash follow: no focused block -> nothing", dash.follow_origin(dash.placement({ windows = { docked_window(nil) } }, "DK"), "DK", "P1") == nil)
+	ok("dash follow: floating never follows", dash.follow_origin(fp, "DB", "B1") == nil and dash.follow_origin(nil, "DB", "B1") == nil)
+	local fw = view.windows[1]
+	fw.focused_block_id = "B2"
+	ok("dash toggle: floating dashboard -> close its layer", dash.toggle_plan(fw).action == "close_layer" and dash.toggle_plan(fw).layer_id == "L1")
+	ok("dash toggle: no dashboard -> open", dash.toggle_plan(view.windows[2]).action == "open")
+	local tw = docked_window("P1")
+	local tpl = dash.toggle_plan(tw)
+	ok("dash toggle: docked and not focused -> focus it", tpl.action == "focus" and tpl.block_id == "DK")
+	tpl = dash.toggle_plan(docked_window("DK"))
+	ok("dash toggle: docked and focused -> close the block", tpl.action == "close_block" and tpl.block_id == "DK")
+	local both = docked_window("DK")
+	both.layers[#both.layers + 1] = { kind = "floating", layer_id = "F", blocks = { { block_id = "DF", creator_name = "com.superlogical.terminal", label = "Session Tree Dashboard" } } }
+	ok("dash toggle: a float wins over a docked one", dash.toggle_plan(both).action == "close_layer" and dash.toggle_plan(both).layer_id == "F")
 	local layout = { rect = { 0, 0, 1, 1 }, split = { before = { rect = { 0, 0, 0.5, 1 }, block_id = "B1" }, after = { rect = { 0.5, 0, 0.5, 1 }, block_id = "B2" } } }
 	local rect = dash.find_rect(layout, "B2")
 	ok("dash rect: found in a split", rect and rect[1] == 0.5 and dash.find_rect(layout, "nope") == nil)
@@ -681,11 +717,11 @@ do
 	ok("dash bounds: never past the edge", b[1] >= 0 and b[1] + b[3] <= 1 and b[2] + b[4] <= 1)
 
 	-- after an action
-	local d = dash.after_action("resumed in pane", false, "B1", "S1")
+	local d = dash.after_action("resumed in pane", false, "B1", "S1", fp)
 	ok("dash after: success closes and focuses the target", d.close and d.focus_block == "B1" and d.focus_session == "S1")
 	d = dash.after_action("live outside Rex (pid 5) - read-only", true)
 	ok("dash after: refusal keeps it open with the message", not d.close and d.err and d.message:find("read-only", 1, true))
-	d = dash.after_action("busy -> opened split", false, "B9", "S1")
+	d = dash.after_action("busy -> opened split", false, "B9", "S1", fp)
 	ok("dash after: a split closes it and focuses the split", d.close and d.focus_block == "B9")
 
 	-- scan order
@@ -708,7 +744,7 @@ do
 	scan_idx:scan()
 	ok("index: scan without a filter reads the rest", next(scan_idx:export()) ~= nil)
 
-	-- keys shared with the sidebar (tui.common_key)
+	-- keys shared by every view (tui.common_key)
 	local P = { rows = { { kind = "group", key = "g1", foldable = true, folded = false }, { kind = "session", key = "n:1" }, { kind = "session", key = "n:2" } }, sel = 1, folds = {}, filter = "", filtering = false }
 	ok("keys: j moves down", tui.common_key(P, "j") and P.sel == 2 and P.selected_key == "n:1")
 	tui.common_key(P, "G")

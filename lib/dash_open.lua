@@ -1,6 +1,8 @@
--- The dashboard action: opens the floating dashboard over the focused tab, or
--- closes it when this tab already shows one. Runs in the action's process; the
--- dashboard itself is dashboard.lua, started by `rex do` inside the float.
+-- The dashboard action: opens the floating dashboard over the focused tab. When
+-- the tab already has one, it is a toggle (dash.toggle_plan): a floating
+-- dashboard is closed; a docked (tiled) one is focused when it is not focused,
+-- else closed. Runs in the action's process; the dashboard itself is
+-- dashboard.lua, started by `rex do` inside the float.
 local dir = debug.getinfo(1, "S").source:match("^@?(.*/)") or "./"
 local dash = dofile(dir .. "dash.lua")
 
@@ -8,7 +10,7 @@ local M = {}
 local terminal = "com.superlogical.terminal"
 
 --- ctx: the action context (session_id, block_id). root: the extension folder.
---- rex_binary: path of the rex CLI. Returns "opened" or "closed".
+--- rex_binary: path of the rex CLI. Returns "opened", "closed" or "focused".
 function M.run(ctx, root, rex_binary, extra)
 	if not ctx.session_id then
 		error("no session to open the dashboard in", 0)
@@ -38,13 +40,25 @@ function M.run(ctx, root, rex_binary, extra)
 	if not window then
 		error("no window to open the dashboard in", 0)
 	end
-	local layer_id = dash.find_float(window)
-	if layer_id then
-		local _, err = rex.call("session.close_layer", { session_id = ctx.session_id, layer_id = layer_id })
+	local plan = dash.toggle_plan(window)
+	if plan.action == "close_layer" then
+		local _, err = rex.call("session.close_layer", { session_id = ctx.session_id, layer_id = plan.layer_id })
 		if err ~= nil then
 			error("closing the dashboard: " .. tostring(err), 0)
 		end
 		return "closed"
+	elseif plan.action == "close_block" then
+		local _, err = rex.call("block.close", { session_id = ctx.session_id, block_id = plan.block_id })
+		if err ~= nil then
+			error("closing the dashboard: " .. tostring(err), 0)
+		end
+		return "closed"
+	elseif plan.action == "focus" then
+		local _, err = rex.call("session.focus_block", { session_id = ctx.session_id, block_id = plan.block_id })
+		if err ~= nil then
+			error("focusing the dashboard: " .. tostring(err), 0)
+		end
+		return "focused"
 	end
 	local origin = dash.pick_origin(window, window.focused_block_id or ctx.block_id)
 	if not origin then

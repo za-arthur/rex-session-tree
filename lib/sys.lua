@@ -53,7 +53,7 @@ function M.read_file(path)
 end
 
 --- Written to a temp file and renamed, so readers never see half a file.
--- The temp name must differ between processes (the watcher and a dashboard may
+-- The temp name must differ between processes (two dashboards may
 -- write the same cache file at the same time): the address of a fresh table
 -- varies per process, and a counter per write.
 local token = tostring({}):match("0x(%x+)") or tostring(math.random(1, 1e9))

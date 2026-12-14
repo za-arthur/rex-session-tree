@@ -10,7 +10,6 @@ local info = dofile(dir .. "info.lua")
 local M = {}
 
 M.LABEL = "Session Tree Dashboard"
-M.PANEL_LABEL = "Session Tree"
 M.MIN_WIDE = 70 -- columns; narrower floats get the single-column layout
 M.WANT_COLS, M.WANT_ROWS = 100, 30
 local terminal = "com.superlogical.terminal"
@@ -179,13 +178,13 @@ end
 
 -- Windows and blocks -----------------------------------------------------------------
 --- Terminal blocks of one session view that can hold a Claude: { block_id,
---- session_id, window_id, tiled } (not the sidebar, not the dashboard float).
+--- session_id, window_id, tiled } (not the dashboard).
 function M.terminal_blocks(view, session_id)
 	local out = {}
 	for _, w in ipairs(view and view.windows or {}) do
 		for _, layer in ipairs(w.layers or {}) do
 			for _, b in ipairs(layer.blocks or {}) do
-				if b.creator_name == terminal and b.label ~= M.PANEL_LABEL and b.label ~= M.LABEL then
+				if b.creator_name == terminal and b.label ~= M.LABEL then
 					out[#out + 1] = { block_id = b.block_id, session_id = session_id, window_id = w.window_id, tiled = layer.kind == "tiled" }
 				end
 			end
@@ -229,14 +228,13 @@ function M.window_state(origin, blocks, window_id)
 	return { window_id = (b and b.window_id) or window_id, last_work_block = b and origin or nil }
 end
 
---- The pane the dashboard is about: the focused one unless it is the sidebar
---- or a dashboard, else the first pane of the tab that is neither. window is
+--- The pane the dashboard is about: the focused one unless it is a dashboard, else the first pane of the tab that is neither. window is
 --- one entry of session.view's windows. Returns a block id or nil.
 function M.pick_origin(window, focused)
 	local first, first_float
 	for _, layer in ipairs(window and window.layers or {}) do
 		for _, b in ipairs(layer.blocks or {}) do
-			if b.creator_name == terminal and b.label ~= M.PANEL_LABEL and b.label ~= M.LABEL then
+			if b.creator_name == terminal and b.label ~= M.LABEL then
 				if b.block_id == focused then
 					return focused
 				end
@@ -262,17 +260,92 @@ function M.pwd_path(url)
 	end))
 end
 
---- The dashboard float of a window: layer_id, block_id (or nil).
-function M.find_float(window)
+--- The dashboard of a window: { layer_id, block_id, tiled } or nil. A floating
+--- one wins over a docked one (the toggle closes that first).
+function M.find_dashboard(window)
+	local found
 	for _, layer in ipairs(window and window.layers or {}) do
-		if layer.kind ~= "tiled" then
+		for _, b in ipairs(layer.blocks or {}) do
+			if b.label == M.LABEL then
+				local d = { layer_id = layer.layer_id, block_id = b.block_id, tiled = layer.kind == "tiled" }
+				if not d.tiled then
+					return d
+				end
+				found = found or d
+			end
+		end
+	end
+	return found
+end
+
+--- Where a block sits in a session.view snapshot: { window_id, layer_id, tiled,
+--- focused_block_id, window } or nil. Anything but a "tiled" layer counts as
+--- floating (as Rex says to draw unknown kinds).
+function M.placement(view, block_id)
+	if not block_id then
+		return nil
+	end
+	for _, w in ipairs(view and view.windows or {}) do
+		for _, layer in ipairs(w.layers or {}) do
 			for _, b in ipairs(layer.blocks or {}) do
-				if b.label == M.LABEL then
-					return layer.layer_id, b.block_id
+				if b.block_id == block_id then
+					return {
+						window_id = w.window_id,
+						layer_id = layer.layer_id,
+						tiled = layer.kind == "tiled",
+						focused_block_id = w.focused_block_id,
+						window = w,
+					}
 				end
 			end
 		end
 	end
+	return nil
+end
+
+--- After a successful Enter / o / f: close the dashboard only while it floats.
+--- Docked (tiled) it stays; so does a dashboard whose place is unknown.
+function M.should_close_after_action(place)
+	return place ~= nil and not place.tiled
+end
+
+--- A docked dashboard follows the focused pane of its window. Returns the new
+--- origin block id when the window's focus is a terminal pane that is not a
+--- dashboard and not the current origin; nil otherwise (floating, no focus,
+--- focus on the dashboard itself or on the origin already).
+function M.follow_origin(place, own_block, origin)
+	if not place or not place.tiled then
+		return nil
+	end
+	local f = place.focused_block_id
+	if not f or f == own_block or f == origin then
+		return nil
+	end
+	for _, layer in ipairs(place.window and place.window.layers or {}) do
+		for _, b in ipairs(layer.blocks or {}) do
+			if b.block_id == f and b.creator_name == terminal and b.label ~= M.LABEL then
+				return f
+			end
+		end
+	end
+	return nil
+end
+
+--- What the toggle action does in a window: open when there is no dashboard;
+--- close a floating one; a docked one is focused when it is not, else closed.
+--- Returns { action = "open"|"close_layer"|"focus"|"close_block", layer_id, block_id }.
+function M.toggle_plan(window)
+	local d = M.find_dashboard(window)
+	if not d then
+		return { action = "open" }
+	end
+	if not d.tiled then
+		return { action = "close_layer", layer_id = d.layer_id, block_id = d.block_id }
+	end
+	if window.focused_block_id ~= d.block_id then
+		return { action = "focus", layer_id = d.layer_id, block_id = d.block_id }
+	end
+	return { action = "close_block", layer_id = d.layer_id, block_id = d.block_id }
 end
 
 --- Rectangle { x, y, w, h } (fractions) of a block in a layout node.
@@ -317,13 +390,20 @@ function M.bounds(win_cols, win_rows, want_cols, want_rows)
 end
 
 --- What to do once switch.activate / switch.fork returned (message, is_err,
---- block, rex_session): close the float after success and put focus on the
---- target pane; keep it open and show the message otherwise.
-function M.after_action(msg, is_err, block, rex_session)
+--- block, rex_session): put focus on the target pane and, when the dashboard
+--- floats (place from M.placement), close it; a docked one stays open. An error
+--- keeps it open and shows the message. Returns { close, message, err,
+--- focus_block, focus_session }.
+function M.after_action(msg, is_err, block, rex_session, place)
 	if is_err then
 		return { close = false, message = msg, err = true }
 	end
-	return { close = true, message = msg, focus_block = block, focus_session = rex_session }
+	return {
+		close = M.should_close_after_action(place),
+		message = msg,
+		focus_block = block,
+		focus_session = rex_session,
+	}
 end
 
 -- Scan order -------------------------------------------------------------------------

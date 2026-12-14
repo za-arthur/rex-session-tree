@@ -648,7 +648,7 @@ local function last_cwd(s)
 end
 
 --- Summaries as plain data (id -> summary), the shape lib/tree.lua reads and
---- index.json stores. A session id found in two folders is merged.
+--- the index cache stores. A session id found in two folders is merged.
 local function branches_of(e)
 	local s = e.s
 	if not e.par then

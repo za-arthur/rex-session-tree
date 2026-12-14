@@ -64,7 +64,7 @@ local function age(now, iso)
 end
 M.age = age
 
---- Local HH:MM of an ISO UTC timestamp; offset_min shifts it (the panel passes
+--- Local HH:MM of an ISO UTC timestamp; offset_min shifts it (the dashboard passes
 --- the local zone, tests leave it at 0 so goldens do not depend on the machine).
 function M.hhmm(iso, offset_min)
 	local h, mi = tostring(iso or ""):match("T(%d+):(%d+)")

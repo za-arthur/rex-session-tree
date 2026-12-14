@@ -12,7 +12,7 @@ local M = {}
 local terminal = "com.superlogical.terminal"
 local claude_path
 
---- Resolved once, through a login shell (the panel's own PATH is thin).
+--- Resolved once, through a login shell (the dashboard's own PATH is thin).
 function M.claude()
 	if claude_path ~= nil then
 		return claude_path or nil
@@ -46,7 +46,7 @@ end
 
 --- Decides how to open `selected` (summary { id, last_cwd }). Pure.
 --- live: sessionId -> live entry (pid, status, cwd, block_id, window_id, ...).
---- ws: { window_id, last_work_block } of the panel's window.
+--- ws: { window_id, last_work_block } of the dashboard's window.
 --- opts.realpath: path -> canonical path (default: identity).
 --- Returns { action = "focus"|"refuse"|"inplace"|"split", reason, block, id }
 --- where block/id (inplace, focus) name the target pane and its session.
@@ -209,7 +209,7 @@ function M.fork(ctx, target)
 	return open_split(ctx, target, true)
 end
 
---- ctx: { session_id (Rex session of the panel), window_id, anchor (last work
+--- ctx: { session_id (Rex session of the dashboard), window_id, anchor (last work
 --- block) }. target: summary { id, last_cwd }. live: the whole live map.
 --- opts.split = true always opens a split. Returns a status message, whether
 --- it is an error, and (when something was opened or focused) the target

@@ -1,4 +1,4 @@
--- Small JSON files shared between the watcher and the panels, under
+-- Small JSON files of the dashboard (its caches), under
 -- ~/.config/rex/state/rex-session-tree/. Written atomically and only when the
 -- content changed, so readers can poll cheaply.
 local dir = debug.getinfo(1, "S").source:match("^@?(.*/)") or "./"
@@ -44,11 +44,6 @@ function M.write(name, value)
 		return true
 	end
 	return false
-end
-
-function M.remove(name)
-	os.remove(M.path(name))
-	last[name] = nil
 end
 
 return M

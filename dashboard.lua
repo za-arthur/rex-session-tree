@@ -1,10 +1,15 @@
--- The floating dashboard. Runs as `rex do dashboard.lua session=<id> window=<id>
+-- The dashboard. Runs as `rex do dashboard.lua session=<id> window=<id>
 -- origin=<block>` in the float the action rex_session_tree_dashboard opened.
--- It needs no watcher: it reads the repo of the origin pane, scans the
--- transcripts itself (the repo's project folders first, then the rest, sharing
--- index-cache.json with the watcher), and builds the live map from
--- ~/.claude/sessions plus the panes of all sessions.
--- Keys: as the sidebar; Enter/o/f act, then the float closes; q / Esc close.
+-- It reads the repo of the origin pane, scans the transcripts itself (the
+-- repo's project folders first, then the rest, cached in index-cache.json), and
+-- builds the live map from ~/.claude/sessions plus the panes of all sessions.
+-- Keys: Enter/o/f act; q / Esc close (Esc clears a filter first).
+-- It floats at first. The user may dock it into the tiled layout (Rex move
+-- shortcuts); it notices through session_view_changed (dash.placement):
+--   * floating: Enter/o/f close it after success; the origin pane stays fixed;
+--   * tiled: it stays open after Enter/o/f (focus goes to the target pane) and
+--     follows the focused pane of its window: that pane's repo becomes the
+--     scope and the pane the origin (the "last work block" for in-place resume).
 -- It never logs transcript contents.
 --
 -- Nothing here waits for an external command. The script is driven by one
@@ -125,17 +130,20 @@ local attached = {} -- Rex session id -> true
 local view_pending = {}
 local last_refresh, last_reconcile = -math.huge, clock()
 local branch_busy = false
+local place -- last known placement of this block (dash.placement)
+local origin_seq = 0 -- bumped whenever the origin changes; late answers for an older one are dropped
+local check_placement, adopt_origin
 local last_age_mark = 0
 local first_scan_saved = false
 local first_tree = false
 local cold_start = false -- no cache yet: save as soon as the first full scan is done
 
 -- Origin pane --------------------------------------------------------------------
-local function origin_cwd()
-	local ok, r = pcall(rex.block.call, terminal, "process", { session_id = session_id, block_id = origin })
+local function origin_cwd(blk)
+	local ok, r = pcall(rex.block.call, terminal, "process", { session_id = session_id, block_id = blk })
 	local cwd = ok and r and r.foreground and r.foreground.cwd
 	if not cwd or cwd == "" then
-		local ok2, p = pcall(rex.block.call, terminal, "pwd", { session_id = session_id, block_id = origin })
+		local ok2, p = pcall(rex.block.call, terminal, "pwd", { session_id = session_id, block_id = blk })
 		cwd = ok2 and type(p) == "table" and dash.pwd_path(p.pwd) or nil
 	end
 	return cwd
@@ -168,6 +176,23 @@ local function apply_live()
 	end
 end
 
+--- Where the dashboard's own block sits now, from a session.view snapshot: floating
+--- or tiled, its window, its session (Rex may move the block). A docked dashboard
+--- follows the focused pane of its window.
+function check_placement(view, sid)
+	local p = dash.placement(view, block_id)
+	if not p then
+		return
+	end
+	place = p
+	session_id = sid
+	window_arg = p.window_id
+	local nb = dash.follow_origin(p, block_id, origin)
+	if nb then
+		adopt_origin(nb)
+	end
+end
+
 --- Reads one session's layout (a task of its own, then one task per new block
 --- for its pids), so no single unit of work is long.
 local function read_layout(sid)
@@ -176,6 +201,7 @@ local function read_layout(sid)
 		if err ~= nil or not view then
 			return
 		end
+		check_placement(view, sid)
 		local need = lm:set_session(sid, dash.terminal_blocks(view, sid))
 		for _, bid in ipairs(need) do
 			tasks:push(function()
@@ -205,7 +231,8 @@ local function view_soon(sid)
 		return
 	end
 	view_pending[sid] = true
-	rex.after(0.3, function()
+	-- our own session: quick, so that following the focus feels immediate
+	rex.after(sid == session_id and 0.05 or 0.3, function()
 		view_pending[sid] = nil
 		if not attached[sid] then
 			return
@@ -218,6 +245,7 @@ end
 --- only arrive for attached sessions); re-reads the layout of sessions with a
 --- block that has no window yet.
 local function reconcile_sessions()
+	view_soon(session_id) -- safety net for a missed view event (docking, focus)
 	local listed = rex.call("session.list")
 	local known = {}
 	for _, s in ipairs(listed and listed.sessions or {}) do
@@ -275,8 +303,8 @@ local function do_save(force)
 		return
 	end
 	local t0 = prof.start()
-	-- Atomic (temp + rename); the watcher may write the same files, and the last
-	-- writer wins. Both are regenerable.
+	-- Atomic (temp + rename); two dashboards may write the same files, and
+	-- the last writer wins. Both are regenerable.
 	state.write("index-cache.json", idx:dump())
 	state.write("repos.json", repos.cache)
 	save_deb:done()
@@ -323,6 +351,64 @@ local function begin_scans(cwd)
 	stage = "prefer"
 end
 
+local function refresh_branch()
+	if not P.origin_cwd or branch_busy then
+		return
+	end
+	branch_busy = true
+	local cwd = P.origin_cwd
+	repo_mod.branch_async(jobs, cwd, function(b)
+		branch_busy = false
+		if cwd ~= P.origin_cwd then
+			return refresh_branch()
+		end
+		if b ~= P.branch then
+			P.branch = b
+			P.dirty = true
+		end
+	end)
+end
+
+--- Makes `blk` the origin pane: its cwd gives the repo (asynchronously), which
+--- re-scopes the tree when it differs. Used at start and, docked, when focus moves.
+function adopt_origin(blk)
+	origin = blk
+	origin_seq = origin_seq + 1
+	local seq = origin_seq
+	local cwd = origin_cwd(blk)
+	local booting = stage == "boot" or stage == "booting"
+	if not cwd then
+		if booting then
+			begin_scans(nil)
+		end
+		return
+	end
+	P.origin_cwd = cwd
+	if booting then
+		stage = "boot"
+	end
+	repos:resolve_async(jobs, cwd, { front = true }, function(key)
+		if seq ~= origin_seq then
+			return
+		end
+		local changed = key ~= P.repo
+		P.repo = key
+		if stage == "boot" then
+			begin_scans(cwd)
+		elseif changed then
+			P.tree, P.selected_key, P.sel, P.scroll = nil, nil, 1, 0
+			P.rows_dirty = true
+			prefer = dash.prefer(P.repo, cwd, nil, repo_of)
+			idx_gen:bump()
+		end
+		if changed then
+			P.branch = nil
+		end
+		P.dirty = true
+		refresh_branch()
+	end)
+end
+
 local function boot()
 	state.ensure()
 	local cache = state.read("index-cache.json")
@@ -330,23 +416,13 @@ local function boot()
 		idx:load(cache)
 	end
 	cold_start = cache == nil
-	-- Known cwd -> repo answers: the watcher's index.json and our own repos.json.
-	local seeded = state.read("index.json")
-	repos:seed(seeded and seeded.repos)
+	-- Known cwd -> repo answers from the last run.
 	repos:seed(state.read("repos.json"))
-	local cwd = origin_cwd()
-	P.origin_cwd = cwd
 	for _, s in ipairs((rex.call("session.list") or {}).sessions or {}) do
 		attach_session(s.session_id)
 	end
-	if not cwd then
-		return begin_scans(nil)
-	end
-	stage = "boot"
-	repos:resolve_async(jobs, cwd, { front = true }, function(key)
-		P.repo = key
-		begin_scans(cwd)
-	end)
+	adopt_origin(origin)
+	view_soon(session_id) -- learn whether we start floating or docked
 end
 
 -- Background work ---------------------------------------------------------------------
@@ -364,16 +440,7 @@ local function refresh()
 	if stage == "idle" and not scan_now then
 		start_scan("idle")
 	end
-	if P.origin_cwd and not branch_busy then
-		branch_busy = true
-		repo_mod.branch_async(jobs, P.origin_cwd, function(b)
-			branch_busy = false
-			if b and b ~= P.branch then
-				P.branch = b
-				P.dirty = true
-			end
-		end)
-	end
+	refresh_branch()
 	-- relative ages in the rows move with the clock
 	if now() - last_age_mark >= 5 then
 		last_age_mark = now()
@@ -508,7 +575,7 @@ local function shutdown()
 	prof.note("shutdown")
 end
 
-local function close_float()
+local function close_dashboard()
 	tui.leave()
 	shutdown()
 	rex.call("block.close", { session_id = session_id, block_id = block_id })
@@ -516,12 +583,33 @@ local function close_float()
 	rex.stop(0)
 end
 
---- After a successful action: put focus on the target pane, close the float,
---- and focus again (closing may hand focus back to the pane under it).
+--- Where this block sits right now (fresh session.view; the last known place when
+--- that fails).
+local function current_place()
+	local view, err = rex.call("session.view", { session_id = session_id })
+	if err == nil and view then
+		local p = dash.placement(view, block_id)
+		if p then
+			place, window_arg = p, p.window_id
+		end
+	end
+	return place
+end
+
+--- After a successful action: put focus on the target pane. A floating dashboard
+--- then closes (and focuses again, since closing may hand focus back to the pane
+--- under it); a docked one stays open, focus on the target. An error stays open
+--- with its message.
 local function finish(msg, is_err, block, rex_session)
-	local d = dash.after_action(msg, is_err, block, rex_session)
-	if not d.close then
+	local d = dash.after_action(msg, is_err, block, rex_session, current_place())
+	if d.err then
 		return set_status(d.message, true)
+	end
+	if not d.close then
+		if d.focus_block then
+			rex.call("session.focus_block", { session_id = d.focus_session or session_id, block_id = d.focus_block })
+		end
+		return set_status(d.message, false)
 	end
 	if d.focus_block then
 		rex.call("session.focus_block", { session_id = d.focus_session or session_id, block_id = d.focus_block })
@@ -556,7 +644,7 @@ local function target_session(r)
 	return s
 end
 
---- Switch context: the origin pane plays the part of the sidebar's last work block.
+--- Switch context: the origin pane plays the part of the last work block (a docked dashboard: the followed pane).
 local function make_ctx()
 	local ws = dash.window_state(origin, lm.blocks, window_arg)
 	return { session_id = session_id, window_id = ws.window_id, anchor = ws.last_work_block }
@@ -606,7 +694,7 @@ local function key(k)
 		return
 	end
 	if k == "esc" or k == "q" then
-		close_float()
+		close_dashboard()
 	elseif k == "\r" or k == "\n" then
 		open_selected()
 	elseif k == "o" then
