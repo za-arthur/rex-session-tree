@@ -85,6 +85,30 @@ time and on every view change. The decisions (close after an action, follow the
 focus, the toggle) are pure functions in `lib/dash.lua`, covered by
 `tests/run.lua`.
 
+### Mouse and folds
+
+- Mouse: `lib/tui.lua` turns mouse reporting on in `enter` and off in `leave`
+  (also when the block is closed from outside: `block_closed` for its own
+  block). `escape()` parses `ESC [ < b ; x ; y M|m` into an event table that
+  `poll_keys` hands to `on_mouse` instead of `on_key`. `lib/mouse.lua` (pure)
+  has `parse`, `row_at` and `decide` (click, fold glyph, double click, wheel);
+  `dash.frame` returns `geo` (top line, body height, tree width, scroll) and
+  `render.marker_col` gives the glyph column, so the hit map follows the
+  two-column layout, narrow widths, scrolling and the footer height. Clicks are
+  ignored while the rows are stale (a frame has not been drawn since a fold).
+- Folds: `lib/folds.lua` (no `rex.*`). `folds.json` is
+  `{ repoKey: { nodeKey: true|false } }`, deviations from the defaults only
+  (`a:` subagents and `e:` earlier folded). Node keys are the render row keys
+  (`g:<branch>`, `n:<session>`, `a:<session>`, `e:<session>`,
+  `x:<session>:<agent>`, `s:<session>:<earlier>`, `b:<session>:<edit uuid>`).
+  A chain is keyed by its head, so when a chain grows its fold state resets.
+  `dashboard.lua` works on the live table of the current repo, marks the save
+  dirty when it differs from what was loaded, and the save plan has a `folds`
+  item: it prunes keys not in the (complete, not scanning) tree, caps at 400
+  per repo and 2000 total, and merges per repo into the file as it is on disk,
+  so popups in different repos do not clobber each other (two popups in the same
+  repo: last writer wins).
+
 Debugging: start it with `debug=1` (and `state=<dir>` for a private state dir
 to measure a cold cache) to get `<state dir>/dashboard-debug.log`: per phase
 timings, `K` key-to-paint, `G` gaps between turns (what a key waits for). No
@@ -105,6 +129,8 @@ rex do cli.lua repo=/path/to/repo
 luajit tests/run.lua                         # tests (golden files in tests/golden)
 ```
 
-State files (manifest, per-folder shards, repos.json) live in `~/.config/rex/state/rex-session-tree/`.
+State files (manifest, per-folder shards, repos.json, folds.json) live in `~/.config/rex/state/rex-session-tree/`.
+`state=<dir>` replaces that folder (an empty value is an error, never the real
+dir); always test with a private one.
 The CLI hides prompt snippets of `↺` rows unless `snippets=1`, and shows times
 in UTC (the dashboard uses the local zone).

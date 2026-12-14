@@ -22,11 +22,19 @@
 -- to <state dir>/dashboard-debug.log (lib/prof.lua).
 
 local dir = debug.getinfo(1, "S").source:match("^@?(.*/)") or "./"
-if rex.args.state then
-	os.setenv("RST_STATE_DIR", tostring(rex.args.state))
-end
 local sys = dofile(dir .. "lib/sys.lua")
 local state = dofile(dir .. "lib/state.lua")
+do
+	-- An empty state= is an error: it must never fall back to the real state dir.
+	local sdir, serr = state.check_arg(rex.args.state)
+	if serr then
+		io.stderr:write(serr .. "\n")
+		error(serr, 0)
+	end
+	if sdir then
+		os.setenv("RST_STATE_DIR", sdir)
+	end
+end
 local tree_mod = dofile(dir .. "lib/tree.lua")
 local switch = dofile(dir .. "lib/switch.lua")
 local repo_mod = dofile(dir .. "lib/repo.lua")
@@ -35,6 +43,8 @@ local cache_mod = dofile(dir .. "lib/cache.lua")
 local live_mod = dofile(dir .. "lib/live.lua")
 local nav = dofile(dir .. "lib/nav.lua")
 local tui = dofile(dir .. "lib/tui.lua")
+local mouse = dofile(dir .. "lib/mouse.lua")
+local folds_mod = dofile(dir .. "lib/folds.lua")
 local dash = dofile(dir .. "lib/dash.lua")
 local reconcile = dofile(dir .. "lib/reconcile.lua")
 local prof = dofile(dir .. "lib/prof.lua")
@@ -122,6 +132,7 @@ local idx_gen, repos_gen = sched.gen(), sched.gen()
 local idx = index_mod.new()
 local cache = cache_mod.new(state.default, { claude_dir = idx.claude_dir })
 local repos = repo_mod.new()
+local folds = folds_mod.new(state.default) -- fold state per repo (folds.json)
 local repos_dirty = false -- repos.json needs a write
 local slugs, slug_set = {}, {} -- project folders of the repo (scanned), as list and set
 local scope_id = 0 -- bumped whenever the set of folders is chosen again
@@ -368,6 +379,19 @@ local function do_save(force)
 				end,
 			}
 		end
+		if folds:dirty() then
+			save_items[#save_items + 1] = {
+				name = "folds",
+				fn = function()
+					-- prune only against a complete tree
+					local live = {}
+					if P.repo and P.tree and P.tree.count > 0 and not P.scanning then
+						live[P.repo] = folds_mod.live_keys(P.tree)
+					end
+					return folds:save(live)
+				end,
+			}
+		end
 		save_pos = 1
 		save_deb.t0, save_deb.bytes = prof.start(), 0
 	end
@@ -568,6 +592,10 @@ function adopt_origin(blk)
 		end
 		local changed = key ~= P.repo
 		P.repo = key
+		if changed or stage == "boot" then
+			P.folds = key and folds:get(key) or {}
+			P.rows_dirty = true
+		end
 		if stage == "boot" then
 			begin_scans(cwd)
 		elseif changed then
@@ -589,6 +617,7 @@ local function boot()
 	-- Known cwd -> repo answers from the last run.
 	local rj, rtext = state.read("repos.json")
 	repos:seed(rj)
+	folds:load()
 	local t0 = prof.start()
 	local how = cache:migrate(function(cwd)
 		return repos:peek(cwd)
@@ -732,6 +761,7 @@ local function draw()
 		show_help = P.show_help,
 	})
 	P.scroll = f.scroll
+	P.geo, P.geo_rows = f.geo, P.rows
 	local out = { "\27[?2026h" }
 	for i, line in ipairs(f.lines) do
 		out[#out + 1] = string.format("\27[%d;1H%s\27[K", i, line)
@@ -750,6 +780,9 @@ end
 local function shutdown()
 	scan_epoch = scan_epoch + 1
 	jobs:kill_all()
+	if folds:dirty() then
+		save_deb:mark()
+	end
 	pcall(do_save, true)
 	prof.note("shutdown")
 end
@@ -901,6 +934,30 @@ local function key(k)
 	end
 end
 
+--- A mouse report (lib/mouse.lua decides). Uses the geometry of the last frame;
+--- ignored while the rows are stale (a fold or rebuild waits for the next frame).
+local function on_mouse(ev)
+	if not P.geo or P.geo_rows ~= P.rows or P.rows_dirty then
+		return
+	end
+	local a
+	a, P.last_click = mouse.decide(ev, P.geo, P.rows, P.sel, P.last_click, clock(), { filtering = P.filtering })
+	if not a then
+		return
+	end
+	P.dirty = true
+	if a.act == "scroll" then
+		tui.wheel(P, a.delta)
+		return
+	end
+	tui.select_row(P, a.row)
+	if a.act == "fold" then
+		toggle_fold()
+	elseif a.act == "open" then
+		open_selected()
+	end
+end
+
 -- Events -------------------------------------------------------------------------------
 -- Handlers only update tables (the layout is re-read in a task). Events arrive
 -- for attached sessions only, which attach_session / reconcile_sessions ensure.
@@ -928,6 +985,9 @@ end, "process_changed"))
 
 rex.on("block_closed", safe(function(ctx, ev)
 	local id = ev.block_id or ctx.block_id
+	if id == block_id then
+		tui.mouse_off() -- closed from outside: leave no mouse mode behind
+	end
 	if id then
 		lm:on_closed(id)
 	end
@@ -957,7 +1017,10 @@ local function turn()
 	last_tick = t0
 	local nkeys = tui.poll_keys(key, function(msg)
 		set_status(msg, true)
-	end)
+	end, on_mouse)
+	if nkeys > 0 and folds:dirty() then
+		save_deb:mark()
+	end
 	if nkeys > 0 then
 		quiet:touch()
 		P.dirty = true

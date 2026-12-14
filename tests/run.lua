@@ -23,6 +23,8 @@ local nav = dofile(root .. "/lib/nav.lua")
 local info = dofile(root .. "/lib/info.lua")
 local dash = dofile(root .. "/lib/dash.lua")
 local tui = dofile(root .. "/lib/tui.lua")
+local mouse = dofile(root .. "/lib/mouse.lua")
+local folds_mod = dofile(root .. "/lib/folds.lua")
 local linebuf = dofile(root .. "/lib/linebuf.lua")
 local sched = dofile(root .. "/lib/sched.lua")
 local jobs_mod = dofile(root .. "/lib/jobs.lua")
@@ -1350,6 +1352,289 @@ do
 	c9.store:write("index-cache.json", { version = 1, files = {} })
 	ok("migrate: an old file of another version is dropped", c9:migrate(repo_of) == "dropped" and sys.read_file(c9.store:path("index-cache.json")) == nil)
 	sh("rm -rf " .. tmp .. " " .. t3)
+end
+
+
+-- Mouse: SGR parsing, key reader, hit test and click decisions -------------------
+do
+	local function ev(body) return mouse.parse(body) end
+	local e = ev("<0;12;34M")
+	ok("mouse.parse: left press", e and e.kind == "press" and e.button == 0 and e.x == 12 and e.y == 34)
+	e = ev("<0;12;34m")
+	ok("mouse.parse: release", e and e.kind == "release" and e.button == 0)
+	e = ev("<2;1;1M")
+	ok("mouse.parse: right button", e.kind == "press" and e.button == 2)
+	e = ev("<64;5;6M")
+	ok("mouse.parse: wheel up", e.kind == "wheel" and e.dir == -1 and e.x == 5 and e.y == 6)
+	ok("mouse.parse: wheel down", ev("<65;5;6M").dir == 1)
+	ok("mouse.parse: wheel with ctrl keeps the wheel", ev("<80;5;6M").kind == "wheel" and ev("<80;5;6M").ctrl)
+	ok("mouse.parse: motion", ev("<32;5;6M").kind == "motion")
+	ok("mouse.parse: big coordinates", ev("<0;1000;1000M").x == 1000)
+	ok("mouse.parse: junk is nil", ev("A") == nil and ev("<0;1M") == nil and ev("<x;1;1M") == nil and ev("") == nil)
+
+	-- the key reader: bytes come from io.read; arrows and Esc are unchanged
+	local real_read, real_rex = io.read, rawget(_G, "rex")
+	rex = { sleep = function() end }
+	local function reader(str)
+		local pos = 0
+		io.read = function()
+			pos = pos + 1
+			if pos > #str then return nil end
+			return str:sub(pos, pos)
+		end
+	end
+	local function keys_of(str)
+		reader(str)
+		local out = {}
+		while true do
+			local k = io.read(1)
+			if not k then break end
+			out[#out + 1] = tui.key_of(k)
+		end
+		return out
+	end
+	local k = keys_of("\27[A\27[B\27[C\27[D")
+	ok("tui.key_of: arrows still parse", k[1] == "up" and k[2] == "down" and k[3] == "right" and k[4] == "left")
+	k = keys_of("\27")
+	ok("tui.key_of: a bare Esc", #k == 1 and k[1] == "esc")
+	k = keys_of("j\27[<0;12;34Mk\27[<65;5;6M\27[<0;12;34m")
+	ok("tui.key_of: mouse reports between keys", k[1] == "j" and type(k[2]) == "table" and k[2].kind == "press" and k[2].x == 12 and k[3] == "k"
+		and k[4].kind == "wheel" and k[5].kind == "release" and #k == 5)
+	k = keys_of("\27[<64;100;45M\27")
+	ok("tui.key_of: Esc right after a report is still Esc", k[1].kind == "wheel" and k[2] == "esc")
+	k = keys_of("\27[1;5Cq")
+	ok("tui.key_of: other sequences are swallowed", k[1] == nil and k[2] == "q" or (#k == 1 and k[1] == "q"))
+	-- poll_keys routes reports to on_mouse
+	reader("a\27[<0;3;4Mb")
+	local got_keys, got_mouse = {}, {}
+	local n = tui.poll_keys(function(x) got_keys[#got_keys + 1] = x end, nil, function(m) got_mouse[#got_mouse + 1] = m end)
+	ok("tui.poll_keys: keys and mouse reports are separated", n == 3 and table.concat(got_keys) == "ab" and #got_mouse == 1 and got_mouse[1].y == 4)
+	io.read = real_read
+	rex = real_rex
+	ok("mouse on/off sequences", mouse.ON:find("?1000h", 1, true) and mouse.ON:find("?1006h", 1, true) and mouse.OFF:find("?1000l", 1, true) and mouse.OFF:find("?1006l", 1, true))
+
+	-- hit test on a real frame: wide and narrow, scrolled
+	local idx = index.new({ claude_dir = root .. "/tests/fixtures/subagents" })
+	idx:scan()
+	local t = tree.build(idx:export(), function() return "R" end, "R")
+	local rows = render.rows(t, { now = 0 })
+	local function frame(cols, rows_h, sel, scroll, fl)
+		return dash.frame({ cols = cols, rows = rows_h, color = false, header = "h", footer = dash.footer({}, dash.layout(cols).width),
+			rows_r = fl or rows, sel = sel, scroll = scroll, show_info = false })
+	end
+	local f = frame(100, 20, 1, 0)
+	ok("frame geo: top, body height, tree width", f.geo.top == 2 and f.geo.body_h == 18 and f.geo.tree_w == dash.layout(100).tree_w and f.geo.scroll == 0)
+	local fn = frame(50, 20, 1, 0)
+	ok("frame geo: narrow layout uses the whole width", fn.geo.tree_w == 49)
+	ok("mouse.row_at: lines map to rows", mouse.row_at(f.geo, #rows, 2) == 1 and mouse.row_at(f.geo, #rows, 3) == 2
+		and mouse.row_at(f.geo, #rows, 1) == nil and mouse.row_at(f.geo, #rows, 2 + #rows) == nil and mouse.row_at(f.geo, #rows, 2 + 18) == nil)
+	local g = { top = 2, body_h = 5, tree_w = 40, scroll = 10 }
+	ok("mouse.row_at: scroll offset", mouse.row_at(g, 30, 2) == 11 and mouse.row_at(g, 30, 6) == 15 and mouse.row_at(g, 30, 7) == nil and mouse.row_at(g, 12, 5) == nil)
+
+	-- rows for decisions: group (depth 0), session, agents group (folded), another session
+	local R = {
+		{ kind = "group", key = "g:main", depth = 0, foldable = true, folded = false },
+		{ kind = "session", key = "n:1", depth = 1, foldable = true, folded = false },
+		{ kind = "agents", key = "a:1", depth = 2, foldable = true, folded = true },
+		{ kind = "ghost", depth = 1 },
+		{ kind = "session", key = "n:2", depth = 1, foldable = false, folded = false },
+	}
+	ok("render.marker_col by depth", render.marker_col(R[1]) == 1 and render.marker_col(R[2]) == 2 and render.marker_col(R[3]) == 4)
+	local geo = { top = 2, body_h = 10, tree_w = 40, scroll = 0 }
+	local function press(x, y) return { kind = "press", button = 0, x = x, y = y } end
+	local a, last = mouse.decide(press(10, 3), geo, R, 1, nil, 100)
+	ok("click: another row selects", a.act == "select" and a.row == 2 and last.key == "n:1")
+	a = mouse.decide(press(10, 3), geo, R, 2, nil, 100)
+	ok("click: the selected row opens (what Enter does)", a.act == "open" and a.row == 2)
+	a, last = mouse.decide(press(10, 6), geo, R, 1, { key = "n:2", t = 99.8 }, 100)
+	ok("click: a double click within 400 ms opens", a.act == "open" and a.row == 5)
+	a = mouse.decide(press(10, 6), geo, R, 1, { key = "n:2", t = 99.0 }, 100)
+	ok("click: a slow second click only selects", a.act == "select")
+	a = mouse.decide(press(10, 6), geo, R, 1, { key = "n:1", t = 99.9 }, 100)
+	ok("click: a quick click on another row only selects", a.act == "select")
+	a = mouse.decide(press(2, 3), geo, R, 1, nil, 100)
+	ok("click: the fold glyph toggles (marker column)", a.act == "fold" and a.row == 2)
+	a = mouse.decide(press(1, 2), geo, R, 1, nil, 100)
+	ok("click: the fold glyph of a depth 0 group", a.act == "fold" and a.row == 1)
+	a = mouse.decide(press(4, 4), geo, R, 1, nil, 100)
+	ok("click: the fold glyph at depth 2", a.act == "fold" and a.row == 3)
+	a = mouse.decide(press(2, 6), geo, R, 1, nil, 100)
+	ok("click: a leaf has no fold glyph", a.act == "select")
+	a = mouse.decide(press(5, 3), geo, R, 1, nil, 100)
+	ok("click: right of the glyph is the row", a.act == "select")
+	ok("click: a ghost row does nothing", mouse.decide(press(10, 5), geo, R, 1, nil, 100) == nil)
+	ok("click: header and footer do nothing", mouse.decide(press(10, 1), geo, R, 1, nil, 100) == nil and mouse.decide(press(10, 12), geo, R, 1, nil, 100) == nil)
+	ok("click: below the last row does nothing", mouse.decide(press(10, 9), geo, R, 1, nil, 100) == nil)
+	ok("click: the info column and separator do nothing", mouse.decide(press(41, 3), geo, R, 1, nil, 100) == nil and mouse.decide(press(80, 3), geo, R, 1, nil, 100) == nil)
+	ok("click: right button, release and motion do nothing", mouse.decide({ kind = "press", button = 2, x = 5, y = 3 }, geo, R, 1, nil, 100) == nil
+		and mouse.decide({ kind = "release", button = 0, x = 5, y = 3 }, geo, R, 1, nil, 100) == nil
+		and mouse.decide({ kind = "motion", button = 0, x = 5, y = 3 }, geo, R, 1, nil, 100) == nil)
+	a = mouse.decide(press(10, 3), geo, R, 2, nil, 100, { filtering = true })
+	ok("click: while filtering a click only selects", a.act == "select")
+	a = mouse.decide({ kind = "wheel", dir = 1, x = 90, y = 1 }, geo, R, 1, nil, 100)
+	ok("wheel: down 3 rows, anywhere", a.act == "scroll" and a.delta == 3)
+	a = mouse.decide({ kind = "wheel", dir = -1, x = 1, y = 1 }, geo, R, 1, nil, 100)
+	ok("wheel: up 3 rows", a.act == "scroll" and a.delta == -3)
+	ok("wheel: horizontal does nothing", mouse.decide({ kind = "wheel", dir = 0, x = 1, y = 1 }, geo, R, 1, nil, 100) == nil)
+
+	-- scrolled and filtered rows through the real frame and selection moves
+	local many = {}
+	for i = 1, 40 do many[i] = { kind = "session", key = "n:" .. i, id = tostring(i), depth = 1, marker = " ", title = "t" .. i, foldable = false, folded = false } end
+	local fm = frame(100, 12, 30, 0, many)
+	ok("scrolled frame: geo follows the selection", fm.geo.scroll > 0 and mouse.row_at(fm.geo, #many, 2) == fm.geo.scroll + 1)
+	local P = { rows = many, sel = 5, selected_key = "n:5", dirty = false }
+	tui.wheel(P, 3)
+	ok("tui.wheel: moves the selection by 3", P.sel == 8 and P.selected_key == "n:8" and P.dirty)
+	tui.wheel(P, -3)
+	ok("tui.wheel: up 3", P.sel == 5)
+	tui.wheel(P, -3)
+	tui.wheel(P, -3)
+	ok("tui.wheel: stops at the top", P.sel == 1)
+	P.sel = 39
+	tui.wheel(P, 3)
+	ok("tui.wheel: stops at the bottom", P.sel == 40)
+	P.rows = { { kind = "session", key = "a" }, { kind = "ghost" }, { kind = "ghost" }, { kind = "ghost" }, { kind = "session", key = "b" } }
+	P.sel = 1
+	tui.wheel(P, 3)
+	ok("tui.wheel: skips ghost rows", P.sel == 5)
+end
+
+-- Persistent folds ---------------------------------------------------------------
+do
+	local function build(case)
+		local idx = index.new({ claude_dir = root .. "/tests/fixtures/" .. case })
+		idx:scan()
+		return tree.build(idx:export(), function() return "R" end, "R")
+	end
+	local function keyset(t)
+		local s = {}
+		for k in pairs(folds_mod.live_keys(t)) do s[k] = true end
+		return s
+	end
+	local ts, tc, te = build("subagents"), build("chain"), build("edit")
+	local ks, kc, ke = keyset(ts), keyset(tc), keyset(te)
+	local kinds = function(set) local c = {} for k in pairs(set) do c[k:sub(1, 2)] = (c[k:sub(1, 2)] or 0) + 1 end return c end
+	ok("fold keys: branch group, session, subagents and agent rows", kinds(ks)["g:"] and kinds(ks)["n:"] and kinds(ks)["a:"] and kinds(ks)["x:"])
+	ok("fold keys: earlier chain and segment rows", kinds(kc)["e:"] and kinds(kc)["s:"])
+	ok("fold keys: rewind rows", kinds(ke)["b:"])
+	local again = keyset(build("subagents"))
+	local same = true
+	for k in pairs(ks) do same = same and again[k] end
+	for k in pairs(again) do same = same and ks[k] end
+	ok("fold keys: identical across rebuilds", same)
+	local sid
+	for k in pairs(ks) do if k:sub(1, 2) == "n:" then sid = k:sub(3) end end
+	ok("fold keys: formats", ks["a:" .. sid] and sid:match("^[%w%-]+$") ~= nil)
+	-- defaults agree with the rows
+	local agree = true
+	for _, t in ipairs({ ts, tc, te }) do
+		for _, r in ipairs(render.rows(t, { expand = true })) do
+			if r.key then agree = agree and (folds_mod.default_folded(r.key) == (r.default_fold == true)) end
+		end
+	end
+	ok("folds.default_folded matches the rows' defaults", agree)
+
+	local tmp = mktmp()
+	local st = state.open(tmp)
+	local f1 = folds_mod.new(st)
+	f1:load()
+	local R = "/x/repo/.git"
+	local t1 = f1:get(R)
+	ok("folds: nothing changed is not dirty", not f1:dirty() and f1:save() == 0 and sys.read_file(st:path("folds.json")) == nil)
+	t1["a:s1"] = false -- unfold subagents (deviation)
+	t1["e:s1"] = true -- already the default: not a deviation
+	t1["n:s1"] = true -- fold a session (deviation)
+	t1["n:s2"] = false -- already the default
+	ok("folds: a change is dirty", f1:dirty())
+	ok("folds: save writes", f1:save() > 0 and not f1:dirty())
+	local disk = json.decode(sys.read_file(st:path("folds.json")))
+	ok("folds: only deviations are stored", disk[R]["a:s1"] == false and disk[R]["n:s1"] == true and disk[R]["e:s1"] == nil and disk[R]["n:s2"] == nil)
+	-- round trip: another process applies it to its rows
+	local f2 = folds_mod.new(st)
+	f2:load()
+	local t2 = f2:get(R)
+	ok("folds: load and get round trip", t2["a:s1"] == false and t2["n:s1"] == true and not f2:dirty())
+	local rowsx = render.rows(ts, { folds = f2:get("/other"), now = 0 })
+	local rows_default = render.rows(ts, { folds = {}, now = 0 })
+	ok("folds: an unseen repo has the defaults", #rowsx == #rows_default)
+	local fold_by = { }
+	local ft = {}
+	ft["n:" .. sid] = true
+	local rows_folded = render.rows(ts, { folds = ft, now = 0 })
+	ok("folds: applying a stored fold hides the children", #rows_folded < #rows_default)
+	-- unfold back to the default: the entry disappears
+	t2["a:s1"] = true
+	t2["n:s1"] = false
+	ok("folds: back to defaults is a change", f2:dirty())
+	f2:save()
+	ok("folds: the repo entry is removed when empty", json.decode(sys.read_file(st:path("folds.json")))[R] == nil)
+
+	-- pruning
+	local f3 = folds_mod.new(st)
+	f3:load()
+	local t3 = f3:get(R)
+	t3["a:" .. sid] = false
+	t3["n:gone"] = true
+	t3["e:gone"] = false
+	f3:save({ [R] = ks })
+	local d3 = json.decode(sys.read_file(st:path("folds.json")))[R]
+	ok("folds: nodes that no longer exist are pruned", d3["a:" .. sid] == false and d3["n:gone"] == nil and d3["e:gone"] == nil and t3["n:gone"] == nil)
+	local f3b = folds_mod.new(st)
+	f3b:load()
+	f3b:get(R)["n:gone2"] = true
+	f3b:save() -- no live set (tree incomplete): nothing is pruned
+	ok("folds: no pruning without a complete tree", json.decode(sys.read_file(st:path("folds.json")))[R]["n:gone2"] == true)
+
+	-- two writers, different repos, loaded before either saved
+	local w1, w2 = folds_mod.new(st), folds_mod.new(st)
+	w1:load()
+	w2:load()
+	w1:get("/repo/A")["n:a"] = true
+	w2:get("/repo/B")["n:b"] = true
+	w1:save()
+	w2:save()
+	local dm = json.decode(sys.read_file(st:path("folds.json")))
+	ok("folds: two writers merge per repo", dm["/repo/A"]["n:a"] == true and dm["/repo/B"]["n:b"] == true and dm[R] ~= nil)
+	-- a writer does not resurrect or overwrite repos it did not change
+	local w3 = folds_mod.new(st)
+	w3:load()
+	w3:get("/repo/A") -- read only
+	w1:get("/repo/A")["n:a"] = nil
+	w1:save()
+	w3:save()
+	dm = json.decode(sys.read_file(st:path("folds.json")))
+	ok("folds: an unchanged repo is not rewritten by a stale process", dm["/repo/A"] == nil and dm["/repo/B"] ~= nil)
+
+	-- caps
+	local c = folds_mod.new(st)
+	c:load()
+	local big = c:get("/big")
+	for i = 1, folds_mod.MAX_PER_REPO + 50 do big[string.format("n:%05d", i)] = true end
+	c:save()
+	local cnt = 0
+	for _ in pairs(json.decode(sys.read_file(st:path("folds.json")))["/big"]) do cnt = cnt + 1 end
+	ok("folds: per-repo cap", cnt == folds_mod.MAX_PER_REPO)
+	local old_total = folds_mod.MAX_TOTAL
+	folds_mod.MAX_TOTAL = 402
+	local c2 = folds_mod.new(st)
+	c2:load()
+	c2:get("/repo/C")["n:c"] = true
+	c2:save()
+	dm = json.decode(sys.read_file(st:path("folds.json")))
+	ok("folds: total cap drops other repos, keeps the one written", dm["/repo/C"] ~= nil and dm["/big"] == nil)
+	folds_mod.MAX_TOTAL = old_total
+	-- invalid file counts as empty
+	sys.write_atomic(st:path("folds.json"), "{not json")
+	local bad = folds_mod.new(st)
+	bad:load()
+	ok("folds: an invalid file is empty", next(bad.disk) == nil and next(bad:get(R)) == nil)
+	sh("rm -rf " .. tmp)
+
+	-- state= argument
+	local d, err = state.check_arg("")
+	ok("state=: empty is an error", d == nil and err ~= nil)
+	d, err = state.check_arg("/tmp/x")
+	ok("state=: a folder is accepted, absent is nil without error", d == "/tmp/x" and err == nil and state.check_arg(nil) == nil and select(2, state.check_arg(nil)) == nil)
 end
 
 print(string.format("\n%d passed, %d failed", passed, failed))

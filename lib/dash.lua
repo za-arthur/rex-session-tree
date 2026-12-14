@@ -122,7 +122,7 @@ local sgr = { reset = "\27[0m", bold = "\27[1m", dim = "\27[2m", red = "\27[31m"
 ---   rows_r, sel, scroll, folds-free render rows,
 ---   node, state, utc_offset,                  -- the selected session, for the info column
 ---   show_info, show_help }
---- Returns { lines = {...}, scroll = n }.
+--- Returns { lines = {...}, scroll = n, geo = { top, body_h, tree_w, scroll } }.
 function M.frame(o)
 	local lay = M.layout(o.cols)
 	local width = lay.width
@@ -173,7 +173,8 @@ function M.frame(o)
 	for _, f in ipairs(footer) do
 		lines[#lines + 1] = paint(f[2], f[1])
 	end
-	return { lines = lines, scroll = scroll }
+	-- geo: where the tree is on screen (1-based cells), for the mouse (lib/mouse.lua)
+	return { lines = lines, scroll = scroll, geo = { top = 2, body_h = body_h, tree_w = lay.tree_w, scroll = scroll } }
 end
 
 -- Windows and blocks -----------------------------------------------------------------

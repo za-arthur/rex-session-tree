@@ -244,6 +244,11 @@ function M.rows(t, opts)
 	return rows
 end
 
+--- 1-based column of the fold marker (▸/▾) of a row in render.lines.
+function M.marker_col(r)
+	return r.depth == 0 and 1 or 2 * r.depth
+end
+
 local sgr = {
 	reset = "\27[0m", bold = "\27[1m", dim = "\27[2m", rev = "\27[7m",
 	green = "\27[32m", yellow = "\27[33m", cyan = "\27[36m", magenta = "\27[35m",

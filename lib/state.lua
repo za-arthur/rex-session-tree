@@ -59,6 +59,19 @@ end
 
 local M = { Store = Store }
 
+--- The `state=<dir>` argument: nil when absent, else the folder. An empty one
+--- is an error (it used to fall back to the real state dir). Returns dir, err.
+function M.check_arg(arg)
+	if arg == nil then
+		return nil
+	end
+	local d = tostring(arg)
+	if d == "" or d == "true" then
+		return nil, "state= needs a folder (an empty value would use the real state dir)"
+	end
+	return d
+end
+
 function M.open(d)
 	return Store.new(d)
 end

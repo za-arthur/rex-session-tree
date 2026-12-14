@@ -3,6 +3,7 @@
 local dir = debug.getinfo(1, "S").source:match("^@?(.*/)") or "./"
 local nav = dofile(dir .. "nav.lua")
 local render = dofile(dir .. "render.lua")
+local mouse = dofile(dir .. "mouse.lua")
 
 local M = {}
 
@@ -13,15 +14,25 @@ function M.exec(argv)
 	return ok and r or nil
 end
 
---- Raw tty, alternate screen, hidden cursor.
+--- Raw tty, alternate screen, hidden cursor, mouse reporting (SGR).
 function M.enter()
 	M.exec({ "/bin/sh", "-c", "stty -icanon -echo min 0 time 0 </dev/tty" })
-	io.write("\27[?1049h\27[?25l\27[2J")
+	io.write("\27[?1049h\27[?25l\27[2J" .. mouse.ON)
+	io.flush()
 end
 
---- Back to the normal screen and a sane tty.
+--- Mouse reporting off (also called alone when the block is closed from outside).
+function M.mouse_off()
+	pcall(function()
+		io.write(mouse.OFF)
+		io.flush()
+	end)
+end
+
+--- Back to the normal screen and a sane tty; mouse reporting off.
 function M.leave()
-	io.write("\27[?25h\27[?1049l")
+	io.write(mouse.OFF .. "\27[?25h\27[?1049l")
+	io.flush()
 	M.exec({ "/bin/sh", "-c", "stty sane </dev/tty" })
 end
 
@@ -36,7 +47,8 @@ function M.read_byte()
 end
 
 --- After an ESC byte: "esc" for a bare Esc, "up"/"down"/"left"/"right" for
---- arrows, nil for any other sequence (swallowed).
+--- arrows, a table (lib/mouse.lua parse) for an SGR mouse report, nil for any
+--- other sequence (swallowed).
 function M.escape()
 	local intro = M.read_byte()
 	if intro == nil then
@@ -46,7 +58,7 @@ function M.escape()
 		return nil
 	end
 	local body = ""
-	while #body < 16 do
+	while #body < 24 do
 		local c = M.read_byte()
 		if not c then
 			return nil
@@ -55,6 +67,9 @@ function M.escape()
 		if c:match("[@-~]") then
 			break
 		end
+	end
+	if body:sub(1, 1) == "<" then
+		return mouse.parse(body)
 	end
 	return ({ A = "up", B = "down", C = "right", D = "left" })[body]
 end
@@ -193,9 +208,20 @@ function M.common_key_(P, k)
 	return true
 end
 
+--- Moves the selection by the wheel: n rows (negative = up).
+function M.wheel(P, n)
+	local step = n < 0 and -1 or 1
+	local i = P.sel
+	for _ = 1, math.abs(n) do
+		i = nav.move(P.rows, i, step)
+	end
+	M.select_row(P, i)
+end
+
 --- Reads every key waiting on the tty (non-blocking) and passes each to
---- on_key(key); errors go to on_error. Returns how many keys were read.
-function M.poll_keys(on_key, on_error)
+--- on_key(key) (mouse reports to on_mouse(event) instead); errors go to
+--- on_error. Returns how many keys and reports were read.
+function M.poll_keys(on_key, on_error, on_mouse)
 	local n = 0
 	while true do
 		local k = io.read(1)
@@ -204,7 +230,12 @@ function M.poll_keys(on_key, on_error)
 		end
 		n = n + 1
 		local key = M.key_of(k)
-		if key then
+		if type(key) == "table" then
+			local ok, err = pcall(on_mouse or function() end, key)
+			if not ok and on_error then
+				on_error(tostring(err))
+			end
+		elseif key then
 			local ok, err = pcall(on_key, key)
 			if not ok and on_error then
 				on_error(tostring(err))

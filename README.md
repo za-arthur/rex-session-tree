@@ -77,7 +77,29 @@ column; `r` rescans in-process.
 The footer shows a compact hint (`↵ open  f fork  / find  ? help` at 32
 columns); the filter text is also shown in the header.
 
-Rows under a session (folds live in memory only):
+## Mouse
+
+Mouse reporting is on while the dashboard is open (SGR mode 1000/1006) and
+always switched off again on exit.
+
+- Left click on a row selects it. Clicking the row that is already selected,
+  or a second click on a row within 400 ms, does what `Enter` does.
+- Clicking the fold glyph (`▸`/`▾`, one cell either side) of a foldable row
+  toggles the fold (and selects the row).
+- The wheel moves the selection by 3 rows, wherever the pointer is.
+- Clicks on the header, the footer, the info column, empty space, ghost
+  (`⑂`) rows, other buttons and drags do nothing. While the `/` prompt is open
+  a click only selects (it never opens). Terminal text selection needs the
+  usual modifier (Shift, or Option in some terminals).
+
+## Folds
+
+Folds are remembered per repo across popups (`folds.json` in the state dir):
+only rows you changed from the default are stored; entries for sessions that
+no longer exist are dropped when saving. They are written with the cache save
+(every 30 s while changed) and when the dashboard closes.
+
+Rows under a session (folded or open as you left them; the defaults are below):
 
 - `↪ (n)` a continued-in chain A, B, C collapsed into one row headed by the
   newest session. The older ones are under `↪ earlier (n-1)` (folded by

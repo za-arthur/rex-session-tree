@@ -16,8 +16,8 @@ Planned improvements and known gaps. Internals: [DEVELOPMENT.md](DEVELOPMENT.md)
 
 ## Dashboard UI
 
-- [ ] Mouse support: click selects, a second click opens, the wheel scrolls.
-- [ ] Persist fold state across popups.
+- [x] Mouse support: click selects, a second click opens, the wheel scrolls.
+- [x] Persist fold state across popups.
 - [ ] Wrap the info box at word boundaries; it currently hard-wraps mid-word.
 - [ ] Enter on a `↺` rewind branch closes the float, so its `/rewind` hint is
   never seen. Show the hint in the target pane, or keep the float open.
@@ -25,8 +25,9 @@ Planned improvements and known gaps. Internals: [DEVELOPMENT.md](DEVELOPMENT.md)
   agent id.
 - [ ] Check `cmd+shift+j` against Rex's default keymap (`rex keymap` prints
   nothing).
-- [ ] Let the action pass `debug=1` and `state=<dir>`. An empty `state=`
-  should be an error; today it falls back to the real state dir.
+- [ ] Let the action pass `debug=1` and `state=<dir>`.
+- [x] An empty `state=` is an error (it used to fall back to the real state
+  dir). Only unit tested (`state.check_arg`): do not try it in Rex.
 
 ## Switching and in-place resume
 
@@ -52,6 +53,8 @@ Planned improvements and known gaps. Internals: [DEVELOPMENT.md](DEVELOPMENT.md)
 
 ## Project
 
+- [ ] `tests/run.lua` leaves about 6 `/tmp/rst-test.*` directories per run.
+  Remove them at the end of the run.
 - [ ] Add a short `CLAUDE.md` for agents: test commands, the `rex.every`
   rule (no `rex.sleep`/`rex.wait`/blocking `rex.exec` in `dashboard.lua`),
   pure modules without `rex.*`, never read `~/.claude/sessions/*.key`, never
