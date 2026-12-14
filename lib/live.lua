@@ -3,7 +3,6 @@
 -- the session. procStart is written in UTC while `ps -o lstart=` prints local
 -- time, so ps runs with TZ=UTC for the comparison.
 local dir = debug.getinfo(1, "S").source:match("^@?(.*/)") or "./"
-local sys = dofile(dir .. "sys.lua")
 local json = dofile(dir .. "json.lua")
 
 local M = {}
@@ -11,7 +10,6 @@ local M = {}
 local function norm(s)
 	return (tostring(s or ""):gsub("%s+", " "):gsub("^ ", ""):gsub(" $", ""))
 end
-M._norm = norm
 
 --- The pid of a sessions-folder file name, only for <pid>.json; the
 --- <pid>.<hash>.key files (and anything else) give nil and are never opened.
@@ -66,38 +64,6 @@ function M.build(found, started)
 end
 
 M.PS_ARGV = { "env", "TZ=UTC", "ps", "-o", "pid=,lstart=", "-p" }
-
---- Returns sessionId -> { pid, status, kind, cwd, name, state } where state is
---- "busy" or "idle". opts.claude_dir, opts.exec.
-function M.read(opts)
-	opts = opts or {}
-	local exec = opts.exec or sys.exec
-	local sdir = (opts.claude_dir or (sys.home .. "/.claude")) .. "/sessions"
-	local listing = exec({ "ls", "-1", sdir })
-	local found, pids = {}, {}
-	if listing and listing.stdout then
-		for name in listing.stdout:gmatch("[^\n]+") do
-			local pid = M.pid_of_name(name)
-			if pid then
-				local s = M.decode_file(pid, (opts.read_file or sys.read_file)(sdir .. "/" .. name))
-				if s then
-					found[#found + 1] = s
-					pids[#pids + 1] = pid
-				end
-			end
-		end
-	end
-	if #found == 0 then
-		return {}
-	end
-	local argv = {}
-	for i, a in ipairs(M.PS_ARGV) do
-		argv[i] = a
-	end
-	argv[#argv + 1] = table.concat(pids, ",")
-	local ps = exec(argv)
-	return M.build(found, M.parse_ps(ps and ps.stdout))
-end
 
 --- Adds block info to the live map. blocks: block_id -> { pids = set,
 --- session_id, window_id }. A session with no block is live outside Rex (or a

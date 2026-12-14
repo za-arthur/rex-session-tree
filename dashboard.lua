@@ -628,13 +628,6 @@ local function boot()
 	local rj, rtext = state.read("repos.json")
 	repos:seed(rj)
 	folds:load()
-	local t0 = prof.start()
-	local how = cache:migrate(function(cwd)
-		return repos:peek(cwd)
-	end)
-	if how then
-		prof.stop("migrate." .. how, t0)
-	end
 	cold_start = not cache:load_manifest()
 	prof.note(string.format("start read: manifest %d bytes, repos.json %d bytes", cache.read_bytes, rtext and #rtext or 0))
 	for _, s in ipairs((rex.call("session.list") or {}).sessions or {}) do

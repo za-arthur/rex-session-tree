@@ -4,7 +4,7 @@
 -- a split.
 local dir = debug.getinfo(1, "S").source:match("^@?(.*/)") or "./"
 local sys = dofile(dir .. "sys.lua")
-local live_mod = dofile(dir .. "live.lua")
+local live_mod = dofile(dir .. "livefeed.lua")
 local guard = dofile(dir .. "guard.lua")
 
 local M = {}
@@ -137,7 +137,6 @@ local function read_probe(rex_session, block)
 	probe.screen = f and f.content
 	return probe
 end
-M._read_probe = read_probe
 
 -- Clears a draft in Claude's input box (also a multi-line one, wherever the
 -- cursor is): end of line, kill forward (joins the lines below), then kill back
@@ -232,7 +231,7 @@ function M.activate(ctx, target, live, opts)
 		local plan = M.plan(target, live, { window_id = ctx.window_id, last_work_block = ctx.anchor }, { realpath = M.realpath })
 		if plan.action == "inplace" then
 			local was = live[plan.id]
-			local fresh = (opts.read_live or live_mod.read)({})
+			local fresh = (opts.read_live or live_mod.read_sync)({})
 			local rs = was.rex_session_id or ctx.session_id
 			local probe = (opts.read_probe or read_probe)(rs, plan.block)
 			local safe, why = M.still_safe(plan, target, fresh, live, M.realpath, probe)
@@ -243,7 +242,7 @@ function M.activate(ctx, target, live, opts)
 				end
 				rex.sleep(0.2)
 				-- Look again right before the text that ends in Enter.
-				local fresh2 = (opts.read_live or live_mod.read)({})
+				local fresh2 = (opts.read_live or live_mod.read_sync)({})
 				local probe2 = (opts.read_probe or read_probe)(rs, plan.block)
 				local safe2, why2 = M.still_safe(plan, target, fresh2, live, M.realpath, probe2)
 				if not safe2 then
@@ -261,7 +260,7 @@ function M.activate(ctx, target, live, opts)
 				-- Confirm through sessions/<pid>.json (at most ~3 s).
 				for _ = 1, 15 do
 					rex.sleep(0.2)
-					local now = (opts.read_live or live_mod.read)({})
+					local now = (opts.read_live or live_mod.read_sync)({})
 					if now[target.id] then
 						return "resumed in pane", false, plan.block, rs
 					end

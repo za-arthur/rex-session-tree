@@ -65,7 +65,7 @@ Derived.__index = Derived
 --- deps: array of gens. fn runs from update() when any dep changed since the
 --- last run (or never ran). min_interval (seconds, optional) delays a rerun.
 function M.derived(deps, fn, clock, min_interval)
-	return setmetatable({ deps = deps, fn = fn, seen = {}, clock = clock, min_interval = min_interval or 0, last = -math.huge, runs = 0 }, Derived)
+	return setmetatable({ deps = deps, fn = fn, seen = {}, clock = clock, min_interval = min_interval or 0, last = -math.huge }, Derived)
 end
 
 function Derived:stale()
@@ -89,7 +89,6 @@ function Derived:update(force)
 		self.seen[i] = g.n
 	end
 	self.last = self.clock and self.clock() or 0
-	self.runs = self.runs + 1
 	self.fn()
 	return true
 end

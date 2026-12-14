@@ -152,19 +152,8 @@ function M.select_row(P, i)
 	end
 end
 
---- Keys both UIs treat the same. P: rows, sel, selected_key, folds, filter,
---- filtering, dirty. Returns true when the key was consumed. Esc is consumed
---- only to leave the filter (typed or set); anything else about Esc is the
---- caller's.
-function M.common_key(P, k)
-	local consumed = M.common_key_(P, k)
-	if consumed and (P.filtering or k == "esc" or k == "h" or k == "left" or k == "l" or k == "right" or k == " " or k == "/") then
-		P.rows_dirty = true
-	end
-	return consumed
-end
-
-function M.common_key_(P, k)
+-- The key handling itself; common_key adds the rows_dirty bookkeeping.
+local function handle_key(P, k)
 	if P.filtering then
 		-- incremental: every key edits the text; the tree follows at once
 		if k == "esc" then
@@ -206,6 +195,19 @@ function M.common_key_(P, k)
 		return false
 	end
 	return true
+end
+
+--- Keys of the dashboard that move, fold and filter. P: rows, sel,
+--- selected_key, folds, filter, filtering, dirty. Returns true when the key was
+--- consumed. Esc is consumed only to leave the filter (typed or set); anything
+--- else about Esc is the caller's. rows_dirty is set when the rows must be
+--- rebuilt (a fold or filter change, not a plain move).
+function M.common_key(P, k)
+	local consumed = handle_key(P, k)
+	if consumed and (P.filtering or k == "esc" or k == "h" or k == "left" or k == "l" or k == "right" or k == " " or k == "/") then
+		P.rows_dirty = true
+	end
+	return consumed
 end
 
 --- Moves the selection by the wheel: n rows (negative = up).

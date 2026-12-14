@@ -84,9 +84,27 @@ function M.is_dir(path)
 	return r ~= nil and r.ok
 end
 
---- Wall-clock seconds (os.clock counts CPU time, which rex.exec waits don't use).
-function M.now()
-	return os.time()
+--- A lib/jobs.lua spawn that runs the command to completion at once: the
+--- whole stdout goes to o.on_stdout in one piece and the handle is already
+--- finished. For blocking callers (CLI, tests); see Jobs:run_idle.
+function M.spawn_sync(argv, o)
+	o = o or {}
+	local r, err = M.exec(argv, { cwd = o.cwd, timeout = o.timeout })
+	if not r then
+		return nil, err
+	end
+	if o.on_stdout and r.stdout ~= "" then
+		o.on_stdout(r.stdout)
+	end
+	return {
+		running = function()
+			return false
+		end,
+		result = function()
+			return { ok = r.ok, code = r.code }
+		end,
+		kill = function() end,
+	}
 end
 
 return M

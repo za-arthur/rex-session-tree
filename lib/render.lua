@@ -175,8 +175,7 @@ function M.rows(t, opts)
 		end
 	end
 	for _, g in ipairs(t.groups) do
-		local name = g.name .. (g.decoration and (" " .. g.decoration) or "")
-		local gi = emit({ kind = "group", key = "g:" .. g.name, depth = 0, title = name }, nil)
+		local gi = emit({ kind = "group", key = "g:" .. g.name, depth = 0, title = g.name }, nil)
 		for _, r in ipairs(g.roots) do
 			add_node(r, 1, gi)
 		end

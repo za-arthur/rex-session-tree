@@ -5,6 +5,7 @@
 local dir = debug.getinfo(1, "S").source:match("^@?(.*/)") or "./"
 local sys = dofile(dir .. "sys.lua")
 local live = dofile(dir .. "live.lua")
+local jobs_mod = dofile(dir .. "jobs.lua")
 
 local M = {}
 M.__index = M
@@ -21,12 +22,8 @@ function M.new(o)
 	}, M)
 end
 
-function M:busy()
-	return self.running
-end
-
 --- Starts a cycle unless one is running. cb(map) gets sessionId -> live entry
---- (see live.read); it is not called when the cycle was cancelled.
+--- (see live.build); it is not called when the cycle was cancelled.
 function M:cycle(cb)
 	if self.running then
 		return false
@@ -105,6 +102,22 @@ function M:cycle(cb)
 		end,
 	})
 	return true
+end
+
+--- Blocking one-shot read: a fresh feed, one cycle on a synchronous scheduler.
+--- Returns sessionId -> { pid, status, kind, cwd, name, state } (state "busy"
+--- or "idle"), empty when there is nothing live. opts.claude_dir, opts.read_file,
+--- opts.spawn (default sys.spawn_sync).
+function M.read_sync(opts)
+	opts = opts or {}
+	local jobs = jobs_mod.new({ spawn = opts.spawn or sys.spawn_sync })
+	local feed = M.new({ jobs = jobs, claude_dir = opts.claude_dir, read_file = opts.read_file })
+	local map = {}
+	feed:cycle(function(m)
+		map = m
+	end)
+	jobs:run_idle()
+	return map
 end
 
 return M

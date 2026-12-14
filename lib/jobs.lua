@@ -260,13 +260,16 @@ function M:kill_all()
 	self.running, self.closing, self.queued = {}, {}, {}
 end
 
---- Pids of the jobs still running (to check for leftovers).
-function M:pids()
-	local out = {}
-	for _, j in ipairs(self.running) do
-		out[#out + 1] = j.handle.pid
+--- Runs the scheduler until nothing is queued or running (for a synchronous
+--- spawn, see sys.spawn_sync). A finished process needs a second tick before it
+--- is closed, which the loop provides.
+function M:run_idle()
+	while self:busy() > 0 do
+		self:tick(math.huge)
+		self:drain(function()
+			return true
+		end)
 	end
-	return out
 end
 
 return M

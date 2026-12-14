@@ -13,14 +13,12 @@
 -- No rex.* here; the store (lib/state.lua) does the file access.
 local dir = debug.getinfo(1, "S").source:match("^@?(.*/)") or "./"
 local index = dofile(dir .. "index.lua")
-local sys = dofile(dir .. "sys.lua")
 
 local M = {}
 M.__index = M
 
 M.VERSION = index.VERSION
 M.MANIFEST = "manifest.json"
-M.LEGACY = "index-cache.json"
 
 --- store: a lib/state.lua store; opts.claude_dir, opts.fast (rex.json.encode
 --- for shards and the manifest).
@@ -71,59 +69,6 @@ function M:load_manifest()
 		return true
 	end
 	return false
-end
-
---- Migration of the old single file index-cache.json (version 2): when there
---- is no manifest, the old file is split once into shards plus a manifest
---- (so cross-repo parents still resolve at once), then deleted. An unusable
---- old file is just deleted (everything is rebuilt by scanning). repo_of(cwd)
---- -> repo key or nil (the saved repos.json map). Returns "split", "dropped"
---- or nil (nothing to do).
-function M:migrate(repo_of)
-	if self.store:read(M.MANIFEST) ~= nil then
-		return nil
-	end
-	if sys.read_file(self.store:path(M.LEGACY)) == nil then
-		return nil
-	end
-	local old = self.store:read(M.LEGACY) -- nil when it does not parse
-	local result = "dropped"
-	if type(old) == "table" and old.version == 2 and old.claude_dir == self.claude_dir and type(old.files) == "table" then
-		local shards = {}
-		for path, e in pairs(old.files) do
-			local slug = index.slug_of(path)
-			if slug and type(e) == "table" and type(e.s) == "table" then
-				local sh = shards[slug]
-				if not sh then
-					sh = { version = M.VERSION, claude_dir = self.claude_dir, slug = slug, files = {}, agents = {} }
-					shards[slug] = sh
-				end
-				sh.files[path] = e
-				local id = path:match("([^/]+)%.jsonl$")
-				if id then
-					self.manifest.sessions[id] = slug
-				end
-			end
-		end
-		self.store:ensure("projects")
-		for slug, sh in pairs(shards) do
-			local repos = {}
-			for _, e in pairs(sh.files) do
-				for cwd in pairs(type(e.s.cwds) == "table" and e.s.cwds or {}) do
-					local key = repo_of and repo_of(cwd)
-					if key then
-						repos[key] = true
-					end
-				end
-			end
-			self.manifest.slugs[slug] = { repos = sorted_keys(repos) }
-			self.store:write(M.shard_name(slug), sh, { fast = self.fast })
-		end
-		self.store:write(M.MANIFEST, self.manifest, { fast = self.fast })
-		result = "split"
-	end
-	self.store:remove(M.LEGACY)
-	return result
 end
 
 --- Known slugs (names), sorted.

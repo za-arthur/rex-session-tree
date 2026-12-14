@@ -3,8 +3,6 @@
 -- (or from wherever the extension lives; the folder is taken from this path).
 -- Registers the dashboard: action rex_session_tree_dashboard, key cmd+shift+j
 -- (global REX_SESSION_TREE_DASHBOARD_KEY to use another one).
--- The old sidebar and watcher are gone; REX_SESSION_TREE_WATCHER and
--- REX_SESSION_TREE_KEY are ignored.
 local src = debug.getinfo(1, "S").source:match("^@?(.*)$") or ""
 local dir = src:match("^(.*/)[^/]*$") or "./"
 local home = os.getenv("HOME") or ""

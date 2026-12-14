@@ -194,33 +194,6 @@ function M.terminal_blocks(view, session_id)
 	return out
 end
 
---- Pids of a `process` result: the foreground process and its ancestors.
-function M.pid_set(process)
-	local set = {}
-	if type(process) ~= "table" then
-		return set
-	end
-	if process.foreground and process.foreground.pid then
-		set[process.foreground.pid] = true
-	end
-	for _, a in ipairs(process.ancestors or {}) do
-		if a.pid then
-			set[a.pid] = true
-		end
-	end
-	return set
-end
-
---- The shape lib/live.lua attach_blocks wants: block_id -> { session_id,
---- window_id, pids }. entries from terminal_blocks, procs: block_id -> process.
-function M.blocks_map(entries, procs)
-	local out = {}
-	for _, e in ipairs(entries) do
-		out[e.block_id] = { session_id = e.session_id, window_id = e.window_id, pids = M.pid_set(procs[e.block_id]) }
-	end
-	return out
-end
-
 --- The window state switch.plan wants, from the origin pane and the live
 --- blocks map: the origin pane is the "last work block" (the pane the user
 --- came from). window_id falls back to the one passed in.
@@ -408,11 +381,6 @@ function M.after_action(msg, is_err, block, rex_session, place)
 end
 
 -- Scan order -------------------------------------------------------------------------
---- Folder of Claude's project dir for a path: ".../projects/<slug>/<id>.jsonl".
-function M.project_dir(path)
-	return tostring(path):match("/projects/([^/]+)/[^/]+$")
-end
-
 --- How Claude names a project folder: every non-alphanumeric becomes "-".
 function M.slug(cwd)
 	return (tostring(cwd):gsub("[^%w]", "-"))

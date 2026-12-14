@@ -53,19 +53,6 @@ function M.stop(name, t0)
 	end
 end
 
---- Wraps fn so its duration is logged under name.
-function M.wrap(name, fn)
-	return function(...)
-		if not M.enabled then
-			return fn(...)
-		end
-		local t0 = os.clock()
-		local a, b, c, d = fn(...)
-		emit("P", name, (os.clock() - t0) * 1000)
-		return a, b, c, d
-	end
-end
-
 function M.key(ms)
 	if M.enabled then
 		emit("K", "key", ms)

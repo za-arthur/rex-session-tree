@@ -21,11 +21,6 @@ function M.title(s)
 	return nonempty(s.custom) or nonempty(s.ai) or nonempty(s.last_prompt) or nonempty(s.first) or M.id8(s.id)
 end
 
---- PR seam: decoration for a branch group (e.g. a PR number). None yet.
-function M.decorate_group(branch)
-	return nil
-end
-
 local function newer(a, b)
 	-- Latest activity first; ties broken by id so output is deterministic.
 	if (a.activity or "") ~= (b.activity or "") then
@@ -35,11 +30,7 @@ local function newer(a, b)
 end
 
 --- sessions: id -> summary (lib/index.lua export). repo_of: cwd -> repo key.
---- opts.decorate_group overrides the seam.
-function M.build(sessions, repo_of, repo_key, opts)
-	opts = opts or {}
-	local decorate = opts.decorate_group or M.decorate_group
-
+function M.build(sessions, repo_of, repo_key)
 	local nodes = {}
 	for id, s in pairs(sessions) do
 		local ts, branch
@@ -291,7 +282,6 @@ function M.build(sessions, repo_of, repo_key, opts)
 	end
 	for _, g in ipairs(groups) do
 		table.sort(g.roots, newer)
-		g.decoration = g.branch ~= "" and decorate(g.branch) or nil
 	end
 	table.sort(groups, function(a, b)
 		if a.activity ~= b.activity then
@@ -346,7 +336,7 @@ function M.to_data(tree)
 	end
 	local out = { repo = tree.repo, count = tree.count, groups = {} }
 	for i, g in ipairs(tree.groups) do
-		local gg = { name = g.name, branch = g.branch, decoration = g.decoration, roots = {} }
+		local gg = { name = g.name, branch = g.branch, roots = {} }
 		for j, r in ipairs(g.roots) do
 			gg.roots[j] = node(r)
 		end

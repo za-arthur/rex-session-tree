@@ -49,13 +49,12 @@ back to `encode` under luajit).
   is merged with the one on disk right before writing (union, this process's
   changes win per key). A shard changed by two dashboards at once is
   last-writer-wins (it is regenerable).
-- Migration: if `index-cache.json` (version 2) exists and there is no
-  manifest, it is split once into shards and a manifest (using `repos.json`
-  for the repos), then deleted, so cross-repo parents resolve at once; an
-  unusable old file is just deleted and everything is rebuilt. The cache
-  version is 3; a manifest or shard of another version is ignored.
+- The cache version is 3; a manifest or shard of another version is ignored.
 - Caveats: manifest `sessions` entries of deleted transcripts are not pruned;
-  the CLI does not use the cache (always a full blocking scan).
+  the CLI does not use the cache (always a full scan, blocking: the same
+  scanner as the dashboard's, `index:scan_blocking`, run to the end on a
+  synchronous scheduler with `sys.spawn_sync`; `repo:key` and
+  `livefeed.read_sync` work the same way).
 
 Responsiveness: the dashboard never waits for an external command. Rex only
 delivers `rex.exec.start` output, timers and events while the script is not

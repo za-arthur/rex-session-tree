@@ -57,6 +57,19 @@ local function cli(case, repo_path, extra)
 		luajit, root, repo_path, root, case, extra or ""))
 end
 
+--- A spawn (see lib/jobs.lua) that answers from exec(argv) -> { stdout }.
+local function spawn_of(exec)
+	return function(argv, o)
+		local r = exec(argv)
+		o.on_stdout(r.stdout or "")
+		return {
+			running = function() return false end,
+			result = function() return { ok = true, code = 0 } end,
+			kill = function() end,
+		}
+	end
+end
+
 local function golden(name, actual)
 	local path = root .. "/tests/golden/" .. name .. ".txt"
 	if update then
@@ -101,9 +114,6 @@ do
 	ok("truncated last line is ignored", out:find("Before truncation", 1, true) ~= nil)
 end
 
--- decorate_group seam --------------------------------------------------------
-ok("decorate_group returns nil", tree.decorate_group("main") == nil)
-
 -- Incremental == full -------------------------------------------------------
 --- Summaries as JSON, minus mtime (copies of fixtures get new mtimes).
 local function stable(idx)
@@ -116,7 +126,7 @@ end
 
 local function export_of(claude_dir)
 	local idx = index.new({ claude_dir = claude_dir })
-	idx:scan()
+	idx:scan_blocking()
 	return stable(idx)
 end
 
@@ -153,7 +163,7 @@ for _, case in ipairs({ "linear", "fork", "cycle", "unknown_types", "truncated",
 			local upto = step == 3 and #data or math.floor(#data * step * 0.37)
 			write(tmp .. "/" .. rel, data:sub(1, upto))
 		end
-		idx:scan()
+		idx:scan_blocking()
 	end
 	ok("incremental equals full: " .. case, stable(idx) == export_of(src))
 	sh("rm -rf " .. tmp)
@@ -164,39 +174,27 @@ do
 	local tmp = mktmp()
 	sh("mkdir -p " .. tmp .. "/projects/-p && cp " .. root .. "/tests/fixtures/linear/projects/-fx-repoA/*.jsonl " .. tmp .. "/projects/-p/")
 	local idx = index.new({ claude_dir = tmp })
-	idx:scan()
+	idx:scan_blocking()
 	local f = sh("ls " .. tmp .. "/projects/-p/*.jsonl"):gsub("%s+$", "")
 	append(f, '{"type":"ai-title","aiTitle":"Appended later"}\n{"type":"custom-title","custom')
-	idx:scan()
+	idx:scan_blocking()
 	local a = idx:export()
 	ok("append: title picks up new line, half line waits", a["11111111-1111-4111-8111-111111111111"].ai == "Appended later")
 	append(f, 'Title":"Completed"}\n')
-	idx:scan()
+	idx:scan_blocking()
 	ok("append: completed line is read", idx:export()["11111111-1111-4111-8111-111111111111"].custom == "Completed")
 	ok("append: equals full", stable(idx) == export_of(tmp))
 	-- Shrinking file: rewritten shorter than what was read.
 	write(f, '{"type":"user","uuid":"z","timestamp":"2026-02-02T00:00:00.000Z","cwd":"/fx/repoA","gitBranch":"main","isPrompt":true,"message":{"role":"user","content":"x"}}\n')
-	idx:scan()
+	idx:scan_blocking()
 	local s = idx:export()["11111111-1111-4111-8111-111111111111"]
 	ok("shrunk file is reparsed from 0", s.custom == nil and s.ai == nil and s.last_ts == "2026-02-02T00:00:00.000Z")
 	ok("shrunk: equals full", stable(idx) == export_of(tmp))
 	-- Removed file disappears.
 	os.remove(f)
-	idx:scan()
+	idx:scan_blocking()
 	ok("removed file leaves the index", next(idx:export()) == nil)
 	sh("rm -rf " .. tmp)
-end
-
--- Budgeted scan converges to the same result --------------------------------
-do
-	local src = root .. "/tests/fixtures/multi"
-	local idx = index.new({ claude_dir = src })
-	local rounds = 0
-	repeat
-		idx:scan(1)
-		rounds = rounds + 1
-	until not idx.pending or rounds > 20
-	ok("budgeted scan converges", stable(idx) == export_of(src))
 end
 
 -- Tree / render units -------------------------------------------------------
@@ -261,7 +259,7 @@ end
 do
 	local function export_case(case)
 		local idx = index.new({ claude_dir = root .. "/tests/fixtures/" .. case })
-		idx:scan()
+		idx:scan_blocking()
 		return idx
 	end
 	local e = export_case("edit"):export()["55555555-5555-4555-8555-555555555555"]
@@ -278,7 +276,7 @@ do
 	local tmp = mktmp()
 	sh("mkdir -p " .. tmp .. "/projects/-p && cp " .. root .. "/tests/fixtures/edit/projects/-fx-repoA/*.jsonl " .. tmp .. "/projects/-p/")
 	local idx = index.new({ claude_dir = tmp })
-	idx:scan()
+	idx:scan_blocking()
 	local cache = json.decode(json.encode(idx:dump()))
 	ok("index: the graph is not persisted", next(cache.files) ~= nil and (function()
 		for _, f in pairs(cache.files) do
@@ -293,7 +291,7 @@ do
 	local f = sh("ls " .. tmp .. "/projects/-p/*.jsonl"):gsub("%s+$", "")
 	append(f, '{"type":"user","uuid":"u5","parentUuid":"u4","timestamp":"2026-02-01T15:00:00.000Z","cwd":"/fx/repoA","gitBranch":"main","message":{"role":"user","content":"More"}}\n')
 	append(f, '{"type":"last-prompt","lastPrompt":"More","leafUuid":"u5"}\n')
-	idx2:scan()
+	idx2:scan_blocking()
 	local b = idx2:export()["55555555-5555-4555-8555-555555555555"].branches
 	ok("index: after restart + growth the branch is still found", b and #b == 1 and b[1].uuid == "u2")
 	ok("index: restart + growth equals a fresh scan", stable(idx2) == export_of(tmp))
@@ -307,19 +305,19 @@ do
 		reads[#reads + 1] = p
 		return sys.read_file(p)
 	end })
-	idx3:scan()
+	idx3:scan_blocking()
 	local ag = idx3:export()["77777777-7777-4777-8777-777777777777"].agents
 	ok("subagents: 2 metas, one unfinished", ag and #ag == 2 and ag[1].finished == true and ag[2].finished == false and ag[1].type == "Explore")
 	local n0 = #reads
-	idx3:scan()
+	idx3:scan_blocking()
 	ok("subagents: unchanged metas are not read again", #reads == n0 and n0 == 2)
 	local mp = tmp .. "/projects/-fx-repoA/77777777-7777-4777-8777-777777777777/subagents/agent-bbb222.meta.json"
 	write(mp, '{"agentType":"general-purpose","description":"Run the long benchmark suite","finished":true,"spawnDepth":1}')
-	idx3:scan()
+	idx3:scan_blocking()
 	ag = idx3:export()["77777777-7777-4777-8777-777777777777"].agents
 	ok("subagents: a changed meta is read again", #reads == n0 + 1 and ag[2].finished == true)
 	os.remove(mp)
-	idx3:scan()
+	idx3:scan_blocking()
 	ok("subagents: a removed meta leaves the index", #idx3:export()["77777777-7777-4777-8777-777777777777"].agents == 1)
 	sh("rm -rf " .. tmp)
 end
@@ -328,7 +326,7 @@ end
 do
 	local function build(case)
 		local idx = index.new({ claude_dir = root .. "/tests/fixtures/" .. case })
-		idx:scan()
+		idx:scan_blocking()
 		return tree.build(idx:export(), function() return "R" end, "R")
 	end
 	local function keys(rows)
@@ -499,12 +497,12 @@ do
 	}
 	local opened = {}
 	local exec = function(argv)
-		if argv[1] == "ls" then
-			return { ok = true, stdout = "100.json\n100.abcdef.key\n200.json\n300.json\n" }
+		if argv[1] == "find" then
+			return { ok = true, stdout = "10 1.5 /c/sessions/100.json\n10 1.5 /c/sessions/100.abcdef.key\n10 1.5 /c/sessions/200.json\n10 1.5 /c/sessions/300.json\n" }
 		end
 		return { ok = true, stdout = "  100 Thu Dec 10 13:59:18 2026\n  200 Fri Dec 11 08:00:00 2026\n" }
 	end
-	local map = live.read({ claude_dir = "/c", exec = exec, read_file = function(p)
+	local map = livefeed.read_sync({ claude_dir = "/c", spawn = spawn_of(exec), read_file = function(p)
 		opened[#opened + 1] = p
 		return files[p]
 	end })
@@ -638,9 +636,11 @@ do
 		{ window_id = "W2", layers = { { kind = "tiled", blocks = { { block_id = "B3", creator_name = "com.superlogical.terminal", label = "shell" } } } } } } }
 	local entries = dash.terminal_blocks(view, "S1")
 	ok("dash blocks: terminals only, no dashboard", #entries == 3 and entries[1].block_id == "B1" and entries[3].window_id == "W2")
-	local procs = { B1 = { foreground = { pid = 11 }, ancestors = { { pid = 10 } } }, B2 = { foreground = { pid = 21 } }, B3 = { foreground = { pid = 31 } } }
-	local blocks = dash.blocks_map(entries, procs)
-	ok("dash blocks: pids of foreground and ancestors", blocks.B1.pids[11] and blocks.B1.pids[10] and blocks.B2.pids[21] and blocks.B1.window_id == "W1")
+	local blocks = {
+		B1 = { session_id = "S1", window_id = "W1", pids = { [11] = true, [10] = true } },
+		B2 = { session_id = "S1", window_id = "W1", pids = { [21] = true } },
+		B3 = { session_id = "S1", window_id = "W2", pids = { [31] = true } },
+	}
 	local lv = {
 		C1 = { pid = 10, status = "idle", cwd = "/r", state = "idle" },
 		C2 = { pid = 99, status = "busy", cwd = "/r", state = "busy" },
@@ -737,9 +737,9 @@ do
 	ok("dash repo root / slug / pwd", dash.repo_root("/a/b/.git") == "/a/b" and dash.repo_root("cwd:/a/c") == "/a/c" and dash.slug("/a/b.c_d") == "-a-b-c-d"
 		and dash.pwd_path("file://host/Users/me/a%20b") == "/Users/me/a b" and dash.pwd_path("bogus") == nil)
 	local scan_idx = index.new({ claude_dir = root .. "/tests/fixtures/multi" })
-	scan_idx:scan(nil, { filter = function(path) return path:find("nothing-matches", 1, true) ~= nil end })
+	scan_idx:scan_blocking({ filter = function(path) return path:find("nothing-matches", 1, true) ~= nil end })
 	ok("index: scan filter reads only accepted files", next(scan_idx:export()) == nil)
-	scan_idx:scan()
+	scan_idx:scan_blocking()
 	ok("index: scan without a filter reads the rest", next(scan_idx:export()) ~= nil)
 
 	-- keys shared by every view (tui.common_key)
@@ -768,7 +768,7 @@ do
 
 	-- frame: wide with the info column (golden), narrow, help
 	local fx = index.new({ claude_dir = root .. "/tests/fixtures/chain" })
-	fx:scan()
+	fx:scan_blocking()
 	local rr = repo.new({ no_git = true, map = repo.load_map(root .. "/tests/fixtures/chain/repo-map.json") })
 	local t = tree.build(fx:export(), function(cwd) return rr:key(cwd) end, "/fx/repoA")
 	local rows = render.rows(t, { expand = true, now = 1773100800, snippets = false, live = { ["33333333-3333-3333-3333-333333333333"] = { state = "busy" } } })
@@ -934,7 +934,7 @@ do
 	jk:kill_all()
 	local after
 	jk:submit({ kind = "k", argv = { "printf", "c\n" }, on_done = function(r) after = r end })
-	ok("jobs: kill_all kills the running ones, drops the queue, later submits do nothing", #killed >= 1 and jk:busy() == 0 and after and after.killed == true and kdone == nil and #jk:pids() == 0)
+	ok("jobs: kill_all kills the running ones, drops the queue, later submits do nothing", #killed >= 1 and jk:busy() == 0 and after and after.killed == true and kdone == nil)
 	local js = jobs_mod.new({ spawn = function() return nil, "boom" end })
 	local sres
 	js:submit({ kind = "k", argv = { "x" }, on_done = function(r) sres = r end })
@@ -1038,7 +1038,7 @@ do
 	for _, case in ipairs({ "linear", "fork", "multi", "chain", "edit", "fanout", "truncated" }) do
 		local cd = root .. "/tests/fixtures/" .. case
 		local sync = index.new({ claude_dir = cd })
-		sync:scan()
+		sync:scan_blocking()
 		local aj = jobs_mod.new({ spawn = fake_spawn(17), limits = { jq = 2 } })
 		local async_idx = index.new({ claude_dir = cd })
 		local finished, changes = false, 0
@@ -1050,7 +1050,7 @@ do
 		-- subagent metas are read through the work queue, a few per unit
 		local cd = root .. "/tests/fixtures/subagents"
 		local sync = index.new({ claude_dir = cd })
-		sync:scan()
+		sync:scan_blocking()
 		local aj = jobs_mod.new({ spawn = fake_spawn(17), limits = { jq = 2 } })
 		local q = sched.queue()
 		local ai = index.new({ claude_dir = cd })
@@ -1091,7 +1091,7 @@ do
 		scan_a()
 		ok("async scan: the finished line is read once the file grows", ai.files[file].s.n == g0 + 1 and ai.files[file].offset > before)
 		local fresh = index.new({ claude_dir = tmp })
-		fresh:scan()
+		fresh:scan_blocking()
 		ok("async scan: incremental == fresh blocking scan", stable(ai) == stable(fresh))
 		-- a failing job leaves the entry as it was and is not retried at the same size
 		local bad_jobs = jobs_mod.new({ spawn = function(argv, o)
@@ -1109,7 +1109,7 @@ do
 		append(file, '{"type":"user","uuid":"u-new3","timestamp":"2026-03-03T00:00:00.000Z","message":{"role":"user","content":"z"}}\n')
 		scan_a()
 		local fresh2 = index.new({ claude_dir = tmp })
-		fresh2:scan()
+		fresh2:scan_blocking()
 		ok("async scan: once the file grows it is read again and matches a fresh scan", ai.files[file].offset > snap and ai.failed[file] == nil and stable(ai) == stable(fresh2))
 	end
 
@@ -1159,17 +1159,17 @@ do
 		end
 		return st
 	end
-	local function counting_exec()
+	local function counting_spawn()
 		local n = { jq = 0 }
 		return n, function(argv, opts)
 			if argv[1] == "/bin/sh" and tostring(argv[3] or ""):find("jq", 1, true) then
 				n.jq = n.jq + 1
 			end
-			return sys.exec(argv, opts)
+			return sys.spawn_sync(argv, opts)
 		end
 	end
-	local function popup(st, slugs, ex)
-		local idx = index.new({ claude_dir = cd, exec = ex })
+	local function popup(st, slugs, sp)
+		local idx = index.new({ claude_dir = cd, spawn = sp })
 		local c = cache_mod.new(st, { claude_dir = cd })
 		c:load_manifest()
 		for _, slug in ipairs(slugs) do
@@ -1187,8 +1187,8 @@ do
 	local st = logged_store(tmp .. "/state")
 	local ia, ca = popup(st, {})
 	local ip, cp = popup(st, {})
-	ia:scan(nil, { slugs = { "-fx-repoA" } })
-	ip:scan(nil, { slugs = { "-fx-repoP" } })
+	ia:scan_blocking({ slugs = { "-fx-repoA" } })
+	ip:scan_blocking({ slugs = { "-fx-repoP" } })
 	save(ip, cp)
 	save(ia, ca)
 	local logged = table.concat(st.log, ",")
@@ -1220,16 +1220,16 @@ do
 
 	-- shard selection: a popup in /fx/repoA loads only its folder
 	local names = { "-fx-repoA", "-fx-repoP" }
-	local n_exec, ex = counting_exec()
+	local n_exec, ex = counting_spawn()
 	local c3 = cache_mod.new(st, { claude_dir = cd })
 	ok("cache: manifest is found", c3:load_manifest())
 	local picked = dash.repo_slugs("/fx/repoA", "/fx/repoA", c3:slug_names(), function(n) return c3:slug_repos(n) end)
 	ok("cache: shard selection for a repo", table.concat(picked, ",") == "-fx-repoA" and table.concat(c3:slug_names(), ",") == table.concat(names, ","))
-	local i3 = index.new({ claude_dir = cd, exec = ex })
+	local i3 = index.new({ claude_dir = cd, spawn = ex })
 	for _, slug in ipairs(picked) do c3:load_shard(i3, slug) end
 	ok("cache: only the repo's shard was read", c3.read_shards == 1 and i3.loaded["-fx-repoA"] and not i3.loaded["-fx-repoP"])
 	local before = stable(i3)
-	i3:scan(nil, { slugs = picked })
+	i3:scan_blocking({ slugs = picked })
 	ok("cache: a warm scan of the folder reads nothing and changes nothing", n_exec.jq == 0 and stable(i3) == before and #i3:dirty_slugs() == 0)
 
 	-- cross-repo fork: ghost until the manifest-found shard is loaded lazily
@@ -1277,7 +1277,7 @@ do
 	ok("cache: nothing dirty, nothing written", #st.log == 0)
 	local af = cd .. "/projects/-fx-repoA/33333333-3333-4333-8333-333333333333.jsonl"
 	append(af, '{"type":"ai-title","aiTitle":"Dirty one"}\n')
-	i3:scan(nil, { slugs = picked })
+	i3:scan_blocking({ slugs = picked })
 	ok("cache: a changed file marks only its folder dirty", table.concat(i3:dirty_slugs(), ",") == "-fx-repoA")
 	save(i3, c3)
 	ok("cache: only the dirty shard is written", table.concat(st.log, ",") == "projects/-fx-repoA.json" and #i3:dirty_slugs() == 0)
@@ -1312,7 +1312,7 @@ do
 			for _, sl in ipairs(slug_list) do
 				local ix = index.new({ claude_dir = t2 })
 				if snap[sl] then ix:load(json.decode(snap[sl]), sl) end
-				ix:scan(nil, { slugs = { sl } })
+				ix:scan_blocking({ slugs = { sl } })
 				snap[sl], last[sl] = json.encode_fast(ix:dump(sl)), ix
 			end
 		end
@@ -1326,32 +1326,7 @@ do
 		ok("cache: shard-by-shard incremental equals full: " .. case, json.encode(merged) == export_of(src))
 	end
 	ok("json: encode_fast falls back to the sorted encoder outside Rex", json.encode_fast({ b = 1, a = { 2 } }) == '{"a":[2],"b":1}')
-
-	-- migration from the old single file
-	local t3 = mktmp()
-	sh("mkdir -p " .. t3 .. "/state")
-	local old = index.new({ claude_dir = cd })
-	old:scan()
-	local legacy = old:dump()
-	legacy.version = 2
-	local st3 = state.open(t3 .. "/state")
-	st3:write("index-cache.json", legacy)
-	local c7 = cache_mod.new(st3, { claude_dir = cd })
-	ok("migrate: the old file is split once", c7:migrate(repo_of) == "split")
-	ok("migrate: old file removed, shards and manifest written", sys.read_file(st3:path("index-cache.json")) == nil
-		and sys.read_file(st3:path("projects/-fx-repoA.json")) ~= nil and sys.read_file(st3:path("projects/-fx-repoP.json")) ~= nil)
-	local c8 = cache_mod.new(st3, { claude_dir = cd })
-	ok("migrate: the manifest knows sessions and repos", c8:load_manifest() and c8:slug_of_session(P_ID) == "-fx-repoP" and c8:slug_repos("-fx-repoP")[1] == "/fx/repoP")
-	local i8 = index.new({ claude_dir = cd })
-	c8:load_shard(i8, "-fx-repoA")
-	c8:load_shard(i8, "-fx-repoP")
-	ok("migrate: shards hold what the old file held", stable(i8) == stable(old))
-	ok("migrate: nothing to do the second time", c8:migrate(repo_of) == nil)
-	local c9 = cache_mod.new(state.open(t3 .. "/state2"), { claude_dir = cd })
-	sh("mkdir -p " .. t3 .. "/state2")
-	c9.store:write("index-cache.json", { version = 1, files = {} })
-	ok("migrate: an old file of another version is dropped", c9:migrate(repo_of) == "dropped" and sys.read_file(c9.store:path("index-cache.json")) == nil)
-	sh("rm -rf " .. tmp .. " " .. t3)
+	sh("rm -rf " .. tmp)
 end
 
 
@@ -1415,7 +1390,7 @@ do
 
 	-- hit test on a real frame: wide and narrow, scrolled
 	local idx = index.new({ claude_dir = root .. "/tests/fixtures/subagents" })
-	idx:scan()
+	idx:scan_blocking()
 	local t = tree.build(idx:export(), function() return "R" end, "R")
 	local rows = render.rows(t, { now = 0 })
 	local function frame(cols, rows_h, sel, scroll, fl)
@@ -1503,7 +1478,7 @@ end
 do
 	local function build(case)
 		local idx = index.new({ claude_dir = root .. "/tests/fixtures/" .. case })
-		idx:scan()
+		idx:scan_blocking()
 		return tree.build(idx:export(), function() return "R" end, "R")
 	end
 	local function keyset(t)
@@ -1649,21 +1624,21 @@ do
 	write(cd .. "/sessions/4242.json", json.encode({ pid = 4242, sessionId = "S-CD", status = "idle", procStart = "Mon Dec 14 10:00:00 2026" }))
 	write(cd .. "/sessions/4242.abc.key", "SECRET")
 	local listed, readp = {}, {}
-	local lres = live.read({
+	local lres = livefeed.read_sync({
 		claude_dir = cd,
-		exec = function(argv)
+		spawn = spawn_of(function(argv)
 			listed[#listed + 1] = table.concat(argv, " ")
-			if argv[1] == "ls" then
-				return { stdout = "4242.json\n4242.abc.key\n" }
+			if argv[1] == "find" then
+				return { stdout = "10 1.5 " .. cd .. "/sessions/4242.json\n10 1.5 " .. cd .. "/sessions/4242.abc.key\n" }
 			end
 			return { stdout = "4242 Mon Dec 14 10:00:00 2026\n" }
-		end,
+		end),
 		read_file = function(p)
 			readp[#readp + 1] = p
 			return sys.read_file(p)
 		end,
 	})
-	ok("claude_dir=: live.read lists <dir>/sessions and reads only the .json", listed[1] == "ls -1 " .. cd .. "/sessions" and #readp == 1 and readp[1] == cd .. "/sessions/4242.json" and lres["S-CD"] and lres["S-CD"].state == "idle")
+	ok("claude_dir=: livefeed.read_sync lists <dir>/sessions and reads only the .json", listed[1]:find("find " .. cd .. "/sessions ", 1, true) == 1 and #readp == 1 and readp[1] == cd .. "/sessions/4242.json" and lres["S-CD"] and lres["S-CD"].state == "idle")
 	sh("rm -rf " .. cd)
 end
 

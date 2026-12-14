@@ -14,18 +14,19 @@
 local dir = debug.getinfo(1, "S").source:match("^@?(.*/)") or "./"
 local sys = dofile(dir .. "sys.lua")
 local json = dofile(dir .. "json.lua")
+local jobs_mod = dofile(dir .. "jobs.lua")
 
 local M = {}
 M.__index = M
 
 local PROJECT_JQ = dir .. "project.jq"
 
---- opts.claude_dir, opts.exec (default sys.exec)
+--- opts.claude_dir, opts.read_file, opts.spawn (for scan_blocking; default sys.spawn_sync)
 function M.new(opts)
 	opts = opts or {}
 	return setmetatable({
 		claude_dir = opts.claude_dir or (sys.home .. "/.claude"),
-		exec = opts.exec or sys.exec,
+		spawn = opts.spawn or sys.spawn_sync,
 		read_file = opts.read_file or sys.read_file,
 		files = {}, -- path -> { size, offset, mtime, s = summary, par? = graph }
 		agents = {}, -- meta path -> { size, mtime, sid, a = agent }
@@ -59,18 +60,6 @@ end
 
 function M:clear_dirty(slug)
 	self.dirty[slug] = nil
-end
-
---- Slugs that have at least one transcript in the index (slug -> count).
-function M:slug_counts()
-	local out = {}
-	for path in pairs(self.files) do
-		local slug = slug_of(path)
-		if slug then
-			out[slug] = (out[slug] or 0) + 1
-		end
-	end
-	return out
 end
 
 local function new_summary(id, path)
@@ -276,8 +265,6 @@ local function agents_argv(self, slugs)
 	return argv
 end
 
-M._files_argv = files_argv
-
 --- opts.slugs (a list) -> set of slugs, or nil for everything.
 local function scope_of(opts)
 	if not (opts and opts.slugs) then
@@ -296,36 +283,6 @@ local function parse_stat_line(line)
 	if size then
 		return path, { size = tonumber(size), mtime = tonumber(mtime) }
 	end
-end
-M._parse_stat_line = parse_stat_line
-
-local function parse_listing(text)
-	local out = {}
-	for line in text:gmatch("[^\n]+") do
-		local path, st = parse_stat_line(line)
-		if path then
-			out[path] = st
-		end
-	end
-	return out
-end
-
---- Lists transcripts: path -> { size, mtime }. One find+stat call.
-function M:list(slugs)
-	if slugs and #slugs == 0 then
-		return {}
-	end
-	local r = self.exec(files_argv(self, slugs), { timeout = 30 })
-	return r and parse_listing(r.stdout) or {}
-end
-
---- Lists subagent meta files: path -> { size, mtime }.
-function M:list_agents(slugs)
-	if slugs and #slugs == 0 then
-		return {}
-	end
-	local r = self.exec(agents_argv(self, slugs), { timeout = 30 })
-	return r and parse_listing(r.stdout) or {}
 end
 
 local function read_agent(self, path)
@@ -382,34 +339,7 @@ local function read_agent_into(self, w)
 	return false
 end
 
-local function apply_agents(self, listed, scope)
-	local changed, todo = plan_agents(self, listed, scope)
-	for _, w in ipairs(todo) do
-		if read_agent_into(self, w) then
-			changed = true
-		end
-	end
-	return changed
-end
-
-local function scan_agents(self, slugs, scope)
-	return apply_agents(self, self:list_agents(slugs), scope)
-end
-
 local SCRIPT = 'tail -c +"$2" -- "$1" | head -c "$3" | jq -R -c -f "$4"'
-
-local function parse_chunk(self, entry, path, from, to, par)
-	local r = self.exec({ "/bin/sh", "-c", SCRIPT, "sh", path, tostring(from + 1), tostring(to - from), PROJECT_JQ }, { timeout = 60 })
-	if not r then
-		return
-	end
-	for line in r.stdout:gmatch("[^\n]+") do
-		local rec = json.decode(line)
-		if type(rec) == "table" then
-			fold(entry.s, rec, par)
-		end
-	end
-end
 
 local function has_candidates(s)
 	for _, list in pairs(s.kids) do
@@ -420,35 +350,10 @@ local function has_candidates(s)
 	return false
 end
 
---- Reads the uuid -> parentUuid graph of [0, to) into a new table.
-local function rebuild_graph(self, path, to)
-	local par = {}
-	local r = self.exec({ "/bin/sh", "-c", SCRIPT, "sh", path, "1", tostring(to), PROJECT_JQ }, { timeout = 120 })
-	for line in ((r and r.stdout) or ""):gmatch("[^\n]+") do
-		local rec = json.decode(line)
-		if type(rec) == "table" and message_types[rec.type] and not rec.isSidechain and nonempty(rec.uuid) then
-			par[rec.uuid] = nonempty(rec.parentUuid) or ""
-		end
-	end
-	return par
-end
-
---- Keeps the graph only while the file has a branch candidate.
-local function settle_graph(self, e, path, from, tmp)
-	if not has_candidates(e.s) then
-		e.par = nil
-	elseif not e.par then
-		e.par = (from == 0 and tmp) or rebuild_graph(self, path, e.offset)
-	end
-end
-
---- Reads whatever changed. budget (bytes) limits the work of one call; the
---- rest is picked up by the next call. Returns true when anything changed.
---- opts.filter(path) -> bool limits the files read to those it accepts (the
---- dashboard reads a repo's project folders first).
 --- Compares a listing with what is indexed: forgets vanished files, notes
 --- mtime-only changes, and returns the files to read (newest first), plus
---- whether the index changed. opts.filter(path) limits the files read.
+--- whether the index changed. opts.filter(path) limits the files read (the
+--- dashboard reads a repo's project folders first).
 local function plan(self, listed, opts)
 	local changed = false
 	local scope = scope_of(opts)
@@ -488,50 +393,12 @@ local function plan(self, listed, opts)
 	return work, changed
 end
 
-function M:scan(budget, opts)
-	local listed = self:list(opts and opts.slugs)
-	local work, changed = plan(self, listed, opts)
-	local spent = 0
-	for _, w in ipairs(work) do
-		if budget and spent >= budget then
-			break
-		end
-		local path, st = w.path, w.st
-		local e = self.files[path]
-		if e and st.size < e.offset then
-			e = nil -- the file shrank: start over
-		end
-		if not e then
-			local id = path:match("([^/]+)%.jsonl$")
-			e = { offset = 0, s = new_summary(id, path) }
-			self.files[path] = e
-		end
-		local stop = complete_end(path, e.offset, st.size)
-		if stop and stop > e.offset then
-			local from = e.offset
-			local tmp = (e.par == nil and from == 0) and {} or nil
-			parse_chunk(self, e, path, from, stop, e.par or tmp)
-			spent = spent + (stop - from)
-			e.offset = stop
-			settle_graph(self, e, path, from, tmp)
-		end
-		e.size, e.mtime = st.size, st.mtime
-		touch(self, path)
-		changed = true
-	end
-	self.pending = #work > 0 and (budget ~= nil and spent >= budget)
-	if scan_agents(self, opts and opts.slugs, scope_of(opts)) then
-		changed = true
-	end
-	return changed
-end
-
 -- Asynchronous scan ---------------------------------------------------------------
--- Same result as scan(), but every external command runs through a lib/jobs.lua
--- scheduler, so nothing blocks. A file is folded into a private copy of its
--- summary and swapped in when its job finished OK: partial results are never
--- visible and a failed or killed job leaves the entry as it was (the offset
--- only moves on success).
+-- Every external command runs through a lib/jobs.lua scheduler, so nothing
+-- blocks (scan_blocking runs it to the end on a synchronous one). A file is
+-- folded into a private copy of its summary and swapped in when its job
+-- finished OK: partial results are never visible and a failed or killed job
+-- leaves the entry as it was (the offset only moves on success).
 
 local function copy_summary(s)
 	local c = {}
@@ -692,10 +559,11 @@ end
 
 local AGENTS_PER_UNIT = 8
 
---- Non-blocking scan(). jobs: a lib/jobs.lua scheduler. opts: filter(path),
---- parallel (files read at once, default 2), queue (units of small work go there), on_change() after every file or
---- agent change. done(changed, ok) runs when it is over (ok = false when the
---- listing failed or was cancelled).
+--- Non-blocking scan. jobs: a lib/jobs.lua scheduler. opts: filter(path),
+--- parallel (files read at once, default 2), queue (units of small work go
+--- there; without it they run inline), on_change() after every file or agent
+--- change. done(changed, ok) runs when it is over (ok = false when the listing
+--- failed or was cancelled).
 function M:scan_async(jobs, opts, done)
 	opts = opts or {}
 	local slugs = opts.slugs
@@ -785,6 +653,19 @@ function M:scan_async(jobs, opts, done)
 		end
 		launch()
 	end, slugs ~= nil)
+end
+
+--- Blocking scan for the CLI and tests: scan_async on a synchronous scheduler
+--- (self.spawn), run to the end. opts as for scan_async, except queue.
+--- Returns changed, ok (ok = false when the listing failed).
+function M:scan_blocking(opts)
+	local jobs = jobs_mod.new({ spawn = self.spawn })
+	local changed, ok = false, false
+	self:scan_async(jobs, opts, function(ch, good)
+		changed, ok = ch, good
+	end)
+	jobs:run_idle()
+	return changed, ok
 end
 
 local function last_cwd(s)

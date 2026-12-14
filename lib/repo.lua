@@ -4,6 +4,7 @@
 local dir = debug.getinfo(1, "S").source:match("^@?(.*/)") or "./"
 local sys = dofile(dir .. "sys.lua")
 local json = dofile(dir .. "json.lua")
+local jobs_mod = dofile(dir .. "jobs.lua")
 
 local M = {}
 M.__index = M
@@ -16,6 +17,8 @@ end
 
 local KEY_SCRIPT = 'd=$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && cd "$d" && pwd -P'
 
+--- Blocking key(): resolve_async on a synchronous scheduler. With no_git it
+--- never asks git (map, else "cwd:<path>").
 function M:key(cwd)
 	if not cwd or cwd == "" then
 		return nil
@@ -24,19 +27,18 @@ function M:key(cwd)
 	if hit then
 		return hit
 	end
-	local key
 	if self.no_git then
-		key = self.map[cwd] or ("cwd:" .. cwd)
-	else
-		local r = sys.exec({ "/bin/sh", "-c", KEY_SCRIPT, "sh", cwd }, { timeout = 5 })
-		local out = r and r.ok and r.stdout:match("^[^\n]+")
-		key = out or ("cwd:" .. cwd)
+		hit = self.map[cwd] or ("cwd:" .. cwd)
+		self.cache[cwd] = hit
+		return hit
 	end
-	self.cache[cwd] = key
-	return key
+	local jobs = jobs_mod.new({ spawn = sys.spawn_sync })
+	self:resolve_async(jobs, cwd, nil, function() end)
+	jobs:run_idle()
+	return self.cache[cwd]
 end
 
---- Non-blocking key(): asks git through a lib/jobs.lua scheduler. cb(key) runs
+--- Non-blocking key: asks git through a lib/jobs.lua scheduler. cb(key) runs
 --- when the answer is memoised (at once when it already is). A second ask for a
 --- cwd already being resolved only adds its callback. opts.front: ahead of the queue.
 function M:resolve_async(jobs, cwd, opts, cb)

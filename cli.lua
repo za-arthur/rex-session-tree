@@ -74,7 +74,10 @@ local function main()
 	local no_git = a.no_git ~= nil and a.no_git ~= false and a.no_git ~= "0"
 	local r = repo.new({ no_git = no_git, map = no_git and repo.load_map(claude_dir .. "/repo-map.json") or nil })
 	local idx = index.new({ claude_dir = claude_dir })
-	idx:scan()
+	local _, scanned = idx:scan_blocking()
+	if not scanned then
+		io.stderr:write("warning: could not list " .. claude_dir .. "/projects\n")
+	end
 	local sessions = idx:export()
 	local key = r:key(target)
 	local t = tree.build(sessions, function(cwd)
