@@ -18,7 +18,7 @@
 -- timers and events): each turn reads the keys, draws, then spends a few
 -- milliseconds on background work: starting/polling commands (lib/jobs.lua),
 -- folding their output line by line, small tasks, and rebuilding what changed.
--- Optional: debug=1 (and state=<dir> for a private state dir) writes timings
+-- Optional: claude_dir=<dir> (default ~/.claude); debug=1 (and state=<dir> for a private state dir) writes timings
 -- to <state dir>/dashboard-debug.log (lib/prof.lua).
 
 local dir = debug.getinfo(1, "S").source:match("^@?(.*/)") or "./"
@@ -34,6 +34,16 @@ do
 	if sdir then
 		os.setenv("RST_STATE_DIR", sdir)
 	end
+end
+-- Optional claude_dir=<dir> replaces ~/.claude (transcripts and live sessions).
+local CLAUDE_DIR
+do
+	local cdir, cerr = state.check_claude_arg(rex.args.claude_dir)
+	if cerr then
+		io.stderr:write(cerr .. "\n")
+		error(cerr, 0)
+	end
+	CLAUDE_DIR = cdir
 end
 local tree_mod = dofile(dir .. "lib/tree.lua")
 local switch = dofile(dir .. "lib/switch.lua")
@@ -129,7 +139,7 @@ local save_deb = sched.debounce(clock, SAVE_EVERY)
 save_deb.last = clock() -- the first save comes SAVE_EVERY after the start (or when the first full scan is done)
 local idx_gen, repos_gen = sched.gen(), sched.gen()
 
-local idx = index_mod.new()
+local idx = index_mod.new({ claude_dir = CLAUDE_DIR })
 local cache = cache_mod.new(state.default, { claude_dir = idx.claude_dir })
 local repos = repo_mod.new()
 local folds = folds_mod.new(state.default) -- fold state per repo (folds.json)
@@ -139,7 +149,7 @@ local scope_id = 0 -- bumped whenever the set of folders is chosen again
 local discovered_for = -1
 local save_items, save_pos = nil, 1 -- a save in progress (cache:plan_save items)
 local lm = livemap_mod.new()
-local feed = livefeed_mod.new({ jobs = jobs })
+local feed = livefeed_mod.new({ jobs = jobs, claude_dir = CLAUDE_DIR })
 local live_raw = {} -- sessionId -> live entry, from the sessions files
 local live_sig, lm_seen = "", -1
 local stage = "init" -- init -> boot -> loading -> prefer -> idle
@@ -923,7 +933,7 @@ local function key(k)
 		scan_epoch = scan_epoch + 1
 		scan_now = false
 		first_scan_saved = false
-		idx = index_mod.new()
+		idx = index_mod.new({ claude_dir = CLAUDE_DIR })
 		cache = cache_mod.new(state.default, { claude_dir = idx.claude_dir })
 		repos = repo_mod.new()
 		slugs, slug_set, save_items = {}, {}, nil

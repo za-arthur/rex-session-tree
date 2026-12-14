@@ -34,14 +34,29 @@ local function field(out, label, value, width, max_lines)
 	end
 	local lines, i = {}, 1
 	while i <= #chars and #lines < max_lines do
+		while chars[i] == " " and i < #chars do
+			i = i + 1
+		end
 		local last = #lines == max_lines - 1
 		local take = math.min(room, #chars - i + 1)
+		local next_i = i + take
+		-- Break at the last space that fits, unless this is the last line or
+		-- the word alone is wider than the room (paths, ids): then hard-break.
+		if not last and next_i <= #chars and chars[next_i] ~= " " then
+			for j = i + take - 1, i + 1, -1 do
+				if chars[j] == " " then
+					take = j - i
+					next_i = j + 1
+					break
+				end
+			end
+		end
 		local piece = table.concat(chars, "", i, i + take - 1)
 		if last and i + take - 1 < #chars then
 			piece = table.concat(chars, "", i, i + take - 2) .. "…"
 		end
-		lines[#lines + 1] = piece
-		i = i + take
+		lines[#lines + 1] = (piece:gsub(" +$", ""))
+		i = next_i
 	end
 	if #lines == 0 then
 		lines[1] = value

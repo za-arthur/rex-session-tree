@@ -1635,6 +1635,36 @@ do
 	ok("state=: empty is an error", d == nil and err ~= nil)
 	d, err = state.check_arg("/tmp/x")
 	ok("state=: a folder is accepted, absent is nil without error", d == "/tmp/x" and err == nil and state.check_arg(nil) == nil and select(2, state.check_arg(nil)) == nil)
+
+	-- claude_dir= argument
+	d, err = state.check_claude_arg("")
+	ok("claude_dir=: empty is an error", d == nil and err ~= nil)
+	d, err = state.check_claude_arg("true")
+	ok("claude_dir=: a bare flag is an error", d == nil and err ~= nil)
+	d, err = state.check_claude_arg("/tmp/c")
+	ok("claude_dir=: a folder is accepted, absent is nil without error", d == "/tmp/c" and err == nil and state.check_claude_arg(nil) == nil and select(2, state.check_claude_arg(nil)) == nil)
+	-- the live map reads <claude_dir>/sessions/*.json, never *.key
+	local cd = mktmp()
+	sh("mkdir -p " .. cd .. "/sessions")
+	write(cd .. "/sessions/4242.json", json.encode({ pid = 4242, sessionId = "S-CD", status = "idle", procStart = "Mon Dec 14 10:00:00 2026" }))
+	write(cd .. "/sessions/4242.abc.key", "SECRET")
+	local listed, readp = {}, {}
+	local lres = live.read({
+		claude_dir = cd,
+		exec = function(argv)
+			listed[#listed + 1] = table.concat(argv, " ")
+			if argv[1] == "ls" then
+				return { stdout = "4242.json\n4242.abc.key\n" }
+			end
+			return { stdout = "4242 Mon Dec 14 10:00:00 2026\n" }
+		end,
+		read_file = function(p)
+			readp[#readp + 1] = p
+			return sys.read_file(p)
+		end,
+	})
+	ok("claude_dir=: live.read lists <dir>/sessions and reads only the .json", listed[1] == "ls -1 " .. cd .. "/sessions" and #readp == 1 and readp[1] == cd .. "/sessions/4242.json" and lres["S-CD"] and lres["S-CD"].state == "idle")
+	sh("rm -rf " .. cd)
 end
 
 print(string.format("\n%d passed, %d failed", passed, failed))

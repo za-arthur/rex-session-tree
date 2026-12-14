@@ -18,7 +18,7 @@ Planned improvements and known gaps. Internals: [DEVELOPMENT.md](DEVELOPMENT.md)
 
 - [x] Mouse support: click selects, a second click opens, the wheel scrolls.
 - [x] Persist fold state across popups.
-- [ ] Wrap the info box at word boundaries; it currently hard-wraps mid-word.
+- [x] Wrap the info box at word boundaries.
 - [ ] Enter on a `↺` rewind branch closes the float, so its `/rewind` hint is
   never seen. Show the hint in the target pane, or keep the float open.
 - [ ] Sort subagents by start time (first record or file mtime) instead of by

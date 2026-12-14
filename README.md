@@ -5,6 +5,8 @@ Claude Code conversations as a tree, scoped to the repo of a pane, and switches
 between them. It opens as a floating layer and can be docked into the tiled
 layout, where it follows the focused pane.
 
+![The dashboard over a Rex window, with demo data](doc/dashboard.png)
+
 Tree: repo, then the git branch of each session's latest message, then
 sessions by last activity, with forks nested under the session they forked
 from. Sessions are read from `~/.claude/projects/*/*.jsonl` (read-only).

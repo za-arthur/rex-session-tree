@@ -72,6 +72,20 @@ function M.check_arg(arg)
 	return d
 end
 
+--- The `claude_dir=<dir>` argument: nil when absent, else the folder (the
+--- Claude data dir, with projects/ and sessions/). An empty value is an error.
+--- Returns dir, err.
+function M.check_claude_arg(arg)
+	if arg == nil then
+		return nil
+	end
+	local d = tostring(arg)
+	if d == "" or d == "true" then
+		return nil, "claude_dir= needs a folder (an empty value would use the real ~/.claude)"
+	end
+	return d
+end
+
 function M.open(d)
 	return Store.new(d)
 end
