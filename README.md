@@ -110,3 +110,5 @@ session's latest cwd. The footer says which happened, for example
 ## Development
 
 Internals, debugging, the CLI and tests: [doc/DEVELOPMENT.md](doc/DEVELOPMENT.md).
+
+Planned improvements: [doc/TODO.md](doc/TODO.md).

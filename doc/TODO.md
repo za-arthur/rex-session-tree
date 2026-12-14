@@ -1,0 +1,59 @@
+# TODO
+
+Planned improvements and known gaps. Internals: [DEVELOPMENT.md](DEVELOPMENT.md).
+
+## Index and cache
+
+- [ ] Prune `manifest.json` entries whose transcripts were deleted, and remove
+  `projects/<slug>.json` shards whose project folder is gone.
+- [ ] Two popups in the same repo write the same shard, and the last writer
+  wins. Merge on write if this ever loses data that matters.
+- [ ] Sessions whose cwd was moved or removed fall into a separate `cwd:<path>`
+  group. Map them back to their repo when possible.
+- [ ] Use the stored `fork-context-ref` records to link subagent forks.
+- [ ] The first tree with no cache yet appears in about 0.4 s, compared with
+  0.3 s before the per-folder split. Look at the `ls` and manifest steps.
+
+## Dashboard UI
+
+- [ ] Mouse support: click selects, a second click opens, the wheel scrolls.
+- [ ] Persist fold state across popups.
+- [ ] Wrap the info box at word boundaries; it currently hard-wraps mid-word.
+- [ ] Enter on a `↺` rewind branch closes the float, so its `/rewind` hint is
+  never seen. Show the hint in the target pane, or keep the float open.
+- [ ] Sort subagents by start time (first record or file mtime) instead of by
+  agent id.
+- [ ] Check `cmd+shift+j` against Rex's default keymap (`rex keymap` prints
+  nothing).
+- [ ] Let the action pass `debug=1` and `state=<dir>`. An empty `state=`
+  should be an error; today it falls back to the real state dir.
+
+## Switching and in-place resume
+
+- [ ] The screen guard is tuned to Claude 2.1.346. Verify it against the other
+  modals: rewind menu, session picker, AskUserQuestion, plan approval.
+- [ ] Narrow the race between the final idle check and typing `/resume`.
+- [ ] With several Claude panes in a tab, pick the target by focus history
+  instead of falling back to a split.
+- [ ] Verify in Rex that focusing a live pane in another Rex session switches
+  the view.
+- [ ] Verify the "live outside Rex" refusal in Rex, and `claude attach` for
+  background (`kind: bg`) sessions.
+- [ ] Verify docking into another window or Rex session.
+- [ ] Fork or resume at a specific message, if Claude's interactive CLI ever
+  supports it; `--resume-session-at` currently works only in print mode.
+
+## GitHub integration (deferred from v1)
+
+- [ ] Decorate branch groups with PR number, state and CI status
+  (`gh pr list --head <branch>`, cached for a few minutes).
+- [ ] Open the PR from a branch group or session.
+- [ ] Mark sessions whose branch is merged or deleted as stale.
+
+## Project
+
+- [ ] Add a short `CLAUDE.md` for agents: test commands, the `rex.every`
+  rule (no `rex.sleep`/`rex.wait`/blocking `rex.exec` in `dashboard.lua`),
+  pure modules without `rex.*`, never read `~/.claude/sessions/*.key`, never
+  log transcript contents, test only with throwaway sessions and a private
+  `state=` dir.
